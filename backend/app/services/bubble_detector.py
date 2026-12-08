@@ -13,6 +13,7 @@ from app.utils.geometry import (
     polygon_centroid,
     polygon_to_bbox,
     point_in_polygon,
+    sort_regions_reading_order,
 )
 
 REGION_TYPES = {
@@ -361,6 +362,46 @@ def _match_text_to_contour(
     return matched_ids, matched_regions
 
 
+def _repair_interior_component(
+    component: np.ndarray,
+    x: int,
+    y: int,
+    text_regions: list[dict[str, Any]],
+) -> np.ndarray:
+    """Heal inward notches caused when text strokes touch a bubble border."""
+    height, width = component.shape[:2]
+    kernel_size = _odd(min(height, width) * 0.045, 5, 11)
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (kernel_size, kernel_size))
+    closed = cv2.morphologyEx(component, cv2.MORPH_CLOSE, kernel)
+
+    contours, _ = cv2.findContours(
+        component, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE
+    )
+    if not contours:
+        return component
+    main_contour = max(contours, key=cv2.contourArea)
+    hull = cv2.convexHull(main_contour)
+    hull_mask = np.zeros_like(component)
+    cv2.drawContours(hull_mask, [hull], -1, 255, -1)
+
+    repaired = cv2.bitwise_or(component, cv2.bitwise_and(closed, hull_mask))
+    for text_region in text_regions:
+        tx, ty, tw, th = text_region["bbox"]
+        if tx + tw <= x or ty + th <= y or tx >= x + width or ty >= y + height:
+            continue
+        cx, cy = text_region["center"]
+        if cv2.pointPolygonTest(hull, (float(cx - x), float(cy - y)), False) < 0:
+            continue
+        local_poly = np.rint(text_region["polygon"] - [x, y]).astype(np.int32)
+        text_mask = np.zeros_like(component)
+        cv2.fillPoly(text_mask, [local_poly], 255)
+        text_mask = cv2.dilate(text_mask, np.ones((3, 3), np.uint8))
+        text_mask = cv2.bitwise_and(text_mask, hull_mask)
+        if cv2.countNonZero(cv2.bitwise_and(text_mask, component)) > 0:
+            repaired = cv2.bitwise_or(repaired, text_mask)
+    return repaired
+
+
 def _candidate_for_component(
     component: np.ndarray,
     x: int,
@@ -377,9 +418,15 @@ def _candidate_for_component(
 ) -> tuple[dict[str, Any] | None, str | None]:
     if area <= 0:
         return None, "empty_component"
+    repaired = (
+        _repair_interior_component(component, x, y, text_regions)
+        if polarity == "light"
+        else component
+    )
     contour_polygon = _contour_polygon(component, x, y)
     if contour_polygon is None:
         return None, "missing_contour"
+    interior_polygon = _contour_polygon(repaired, x, y) or contour_polygon
     local_polygon = np.asarray(contour_polygon, dtype=np.float64) - [x, y]
     gray_roi = gray[y : y + height, x : x + width]
     dark_roi = dark[y : y + height, x : x + width]
@@ -407,10 +454,11 @@ def _candidate_for_component(
     dark_inside = float(cv2.mean(dark_roi, mask=component)[0]) / 255.0
 
     contour = np.rint(local_polygon).astype(np.int32).reshape(-1, 1, 2)
-    candidate_bbox = polygon_to_bbox(contour_polygon)
-    candidate_polygon = np.asarray(contour_polygon, dtype=np.float64)
+    candidate_bbox = polygon_to_bbox(interior_polygon)
+    candidate_polygon = np.asarray(interior_polygon, dtype=np.float64)
+    repaired_contour = np.rint(candidate_polygon - [x, y]).astype(np.int32).reshape(-1, 1, 2)
     matched_ids, matched_objs = _match_text_to_contour(
-        contour,
+        repaired_contour,
         candidate_polygon,
         candidate_bbox,
         float(area),
@@ -435,6 +483,22 @@ def _candidate_for_component(
         rectangularity = area / max(1.0, float(width * height))
         if (rectilinear or rectangularity >= 0.85) and area > page_area * 0.06 and text_fill_ratio < 0.14:
             return None, "panel_frame_not_bubble"
+        if (
+            polarity == "light"
+            and area > page_area * 0.05
+            and not rectilinear
+            and circularity < 0.24
+            and text_fill_ratio < 0.25
+        ):
+            return None, "panel_carved_by_artwork"
+        if (
+            polarity == "light"
+            and area < page_area * 0.015
+            and circularity < 0.38
+            and text_fill_ratio > 0.50
+            and ring_brightness < 0.35
+        ):
+            return None, "white_text_halo_not_bubble"
         if polarity == "light":
             non_text_mask = component.copy()
             for item in matched_objs:
@@ -510,6 +574,7 @@ def _candidate_for_component(
         "kind": kind,
         "bubble_type": kind,
         "polarity": polarity,
+        "is_dark": polarity == "dark",
         "confidence": confidence,
         "confidence_basis": "closed_contour_geometry",
         "evidence": {
@@ -1037,6 +1102,51 @@ def detect_bubbles(
             else:
                 candidates.append(candidate)
 
+    # Dark speech bubble pass: catch black/dark speech bubbles even when
+    # first-pass OCR missed the white text inside them.
+    dark_fill = (gray < 75).astype(np.uint8) * 255
+    dark_close_k = _odd(min(height, width) * 0.012, 5, 9)
+    dark_fill_closed = cv2.morphologyEx(
+        dark_fill,
+        cv2.MORPH_CLOSE,
+        cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (dark_close_k, dark_close_k)),
+    )
+    d_count, d_labels, d_stats, _ = cv2.connectedComponentsWithStats(
+        dark_fill_closed, connectivity=8
+    )
+    for label in range(1, d_count):
+        dx, dy, dw, dh, d_area = d_stats[label].tolist()
+        if d_area < max(min_area, page_area * 0.001) or d_area > page_area * 0.15:
+            continue
+        if min(dw, dh) < max(min_side, 18):
+            continue
+        if max(dw, dh) / max(1, min(dw, dh)) > 5.0:
+            continue
+        if dx <= 0 or dy <= 0 or dx + dw >= width or dy + dh >= height:
+            continue
+        d_comp = (d_labels[dy : dy + dh, dx : dx + dw] == label).astype(np.uint8) * 255
+        d_gray = gray[dy : dy + dh, dx : dx + dw]
+        bright_inside = float(cv2.countNonZero(((d_gray > 165) & (d_comp > 0)).astype(np.uint8))) / max(1, d_area)
+        if bright_inside < 0.02 or bright_inside > 0.45:
+            continue
+        candidate, _ = _candidate_for_component(
+            d_comp,
+            dx,
+            dy,
+            dw,
+            dh,
+            d_area,
+            dark,
+            gray,
+            text,
+            page_area,
+            polarity="dark",
+        )
+        if candidate is not None:
+            candidate["source"] = "dark_component"
+            candidates.append(candidate)
+    del d_labels, d_stats, dark_fill, dark_fill_closed
+
     matched_text_ids = {
         region_id
         for candidate in candidates + unknown_candidates
@@ -1328,6 +1438,33 @@ def match_regions_to_bubbles(
         bubble.setdefault("matched_region_ids", []).append(
             region.get("region_id", "?")
         )
+
+    # Sort each bubble's matched_region_ids in reading order (vertical RTL or horizontal LTR).
+    region_by_id = {str(r.get("region_id", "?")): r for r in regions}
+    for bubble in bubbles:
+        mids = bubble.get("matched_region_ids") or []
+        if len(mids) > 1:
+            matched_objs = [region_by_id[mid] for mid in mids if mid in region_by_id]
+            vertical_votes = sum(
+                1
+                for obj in matched_objs
+                if str(obj.get("orientation") or "").lower() == "vertical"
+                or (
+                    not obj.get("orientation")
+                    and obj.get("bbox")
+                    and len(obj["bbox"]) == 4
+                    and obj["bbox"][3] > obj["bbox"][2] * 1.35
+                )
+            )
+            orient = "vertical" if vertical_votes > len(matched_objs) / 2 else "horizontal"
+            ordered = sort_regions_reading_order(
+                matched_objs,
+                orient,
+                bbox_getter=lambda item: item.get("bbox") or polygon_to_bbox(item["polygon"]),
+            )
+            bubble["matched_region_ids"] = [
+                str(obj.get("region_id", "?")) for obj in ordered
+            ]
 
     if unmatched:
         warnings.append(

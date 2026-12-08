@@ -106,3 +106,59 @@ def test_ocr_auto_uses_detected_language_and_regions(monkeypatch):
         assert response.json()["regions"][0]["text"] == "안녕하세요"
     finally:
         client.delete(f"/api/v1/images/{image_id}")
+
+
+def test_ocr_bubble_refinement_is_wired_and_reported(monkeypatch):
+    def fake_recognize(_image, _language):
+        return [
+            {
+                "polygon": [[10, 10], [70, 10], [70, 40], [10, 40]],
+                "text": "OLD",
+                "confidence": 0.4,
+            }
+        ]
+
+    diagnostics = {
+        "enabled": True,
+        "language": "en",
+        "bubbles_considered": 1,
+        "bubbles_refined": 1,
+        "regions_updated": 1,
+        "regions_added": 0,
+        "elapsed_ms": 1.0,
+        "skipped_for_budget": False,
+        "handled_region_ids": ["ocr_000"],
+        "details": [],
+    }
+
+    def fake_refine(_image, regions, _bubbles, _language, _threshold):
+        regions[0]["text"] = "NEW"
+        regions[0]["confidence"] = 0.99
+        return regions, [], diagnostics
+
+    monkeypatch.setattr("app.api.ocr.recognize_image", fake_recognize)
+    monkeypatch.setattr(
+        "app.api.ocr.detect_bubbles", lambda _image, _regions: ([{"bubble_id": "bub_000"}], [])
+    )
+    monkeypatch.setattr("app.api.ocr.refine_ocr_with_bubbles", fake_refine)
+
+    files = {"file": ("page.png", _png_bytes(), "image/png")}
+    upload = client.post(
+        "/api/v1/image/upload",
+        files=files,
+        data={"source_lang": "en", "target_lang": "en"},
+    )
+    assert upload.status_code == 200, upload.text
+    image_id = upload.json()["image_id"]
+
+    try:
+        response = client.post(
+            "/api/v1/ocr",
+            json={"image_id": image_id, "language": "en"},
+        )
+        assert response.status_code == 200, response.text
+        payload = response.json()
+        assert payload["regions"][0]["text"] == "NEW"
+        assert payload["bubble_refinement"] == diagnostics
+    finally:
+        client.delete(f"/api/v1/images/{image_id}")

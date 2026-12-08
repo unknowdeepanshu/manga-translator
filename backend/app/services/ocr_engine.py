@@ -148,7 +148,16 @@ def detect_image(image_bgr: np.ndarray) -> list[dict[str, Any]]:
     return parse_predict_result(result)
 
 
-def recognize_image(image_bgr: np.ndarray, lang: str | None) -> list[dict[str, Any]]:
+def recognize_image(
+    image_bgr: np.ndarray, lang: str | None, **predict_kwargs: Any
+) -> list[dict[str, Any]]:
     ocr = get_ocr(lang)
+    filtered = {k: v for k, v in predict_kwargs.items() if v is not None}
+    if filtered:
+        try:
+            result = ocr.predict(image_bgr, **filtered)
+            return parse_predict_result(result)
+        except TypeError:
+            pass
     result = ocr.predict(image_bgr)
     return parse_predict_result(result)

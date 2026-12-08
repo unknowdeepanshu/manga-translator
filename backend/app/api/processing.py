@@ -1,4 +1,4 @@
-﻿from __future__ import annotations
+from __future__ import annotations
 
 from typing import Any
 
@@ -36,6 +36,7 @@ def process(payload: dict[str, Any]):
     skip = set(payload.get("skip") or [])
     source_lang = payload.get("source_lang") or meta.get("source_lang") or "ja"
     target_lang = payload.get("target_lang") or meta.get("target_lang") or "en"
+    speech_bubbles_only = bool(payload.get("speech_bubbles_only", True))
     stages: dict[str, Any] = {}
     t0 = timed()
 
@@ -77,7 +78,7 @@ def process(payload: dict[str, Any]):
 
     run_stage("detection", lambda: run_detection(DetectionOptions(image_id=image_id, language=source_lang)))
     run_stage("ocr", lambda: run_ocr(OcrOptions(image_id=image_id, language=source_lang)))
-    run_stage("bubbles", lambda: bubbles_detect({"image_id": image_id}))
+    run_stage("bubbles", lambda: bubbles_detect({"image_id": image_id, "speech_bubbles_only": speech_bubbles_only}))
     run_stage("panels", lambda: panels_detect({"image_id": image_id}))
     run_stage(
         "translation",
@@ -92,16 +93,25 @@ def process(payload: dict[str, Any]):
             )
         ),
     )
-    run_stage(
-        "text_removal",
-        lambda: text_removal(
-            TextRemovalRequest(
-                image_id=image_id,
-                expand_px=int(payload.get("expand_px") or 4),
-                method=payload.get("inpaint_method") or "telea",
-            )
-        ),
+
+    ocr_after_bubbles = store.load_json(image_id, "ocr.json") or {}
+    has_enabled_regions = any(
+        r.get("enabled", True) for r in ocr_after_bubbles.get("regions") or []
     )
+    if has_enabled_regions:
+        run_stage(
+            "text_removal",
+            lambda: text_removal(
+                TextRemovalRequest(
+                    image_id=image_id,
+                    expand_px=int(payload.get("expand_px") or 4),
+                    method=payload.get("inpaint_method") or "telea",
+                )
+            ),
+        )
+    else:
+        stages["text_removal"] = {"status": "skipped", "data": None}
+
     run_stage("render", lambda: render(RenderRequest(image_id=image_id, **(payload.get("render") or {}))))
 
     elapsed = round((timed() - t0) * 1000, 1)

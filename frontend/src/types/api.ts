@@ -71,6 +71,18 @@ export interface DetectionResponse {
   language?: string
 }
 
+export interface BubbleRefinementResponse {
+  enabled: boolean
+  language: string
+  bubbles_considered: number
+  bubbles_refined: number
+  regions_updated: number
+  regions_added: number
+  elapsed_ms: number
+  skipped_for_budget: boolean
+  details: Array<Record<string, unknown>>
+}
+
 export interface OcrResponse {
   image_id: string
   regions: Region[]
@@ -80,6 +92,7 @@ export interface OcrResponse {
   language_detection?: LanguageDetectionResponse | null
   low_confidence_count: number
   warnings: string[]
+  bubble_refinement?: BubbleRefinementResponse | null
   visualization_url?: string | null
   json_url?: string | null
 }

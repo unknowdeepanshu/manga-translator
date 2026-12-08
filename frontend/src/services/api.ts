@@ -119,12 +119,14 @@ export async function runOcr(
   language: string,
   usePreprocessed: boolean,
   retryLowConfidence: boolean,
+  bubbleRefinement: boolean,
 ) {
   const { data } = await client.post<OcrResponse>("/api/v1/ocr", {
     image_id: imageId,
     language,
     use_preprocessed: usePreprocessed,
     retry_low_confidence: retryLowConfidence,
+    bubble_refinement: bubbleRefinement,
   });
   return data;
 }

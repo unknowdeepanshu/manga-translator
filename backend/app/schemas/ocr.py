@@ -8,6 +8,7 @@ class OcrOptions(BaseModel):
     language: str | None = None
     use_preprocessed: bool = False
     retry_low_confidence: bool = True
+    bubble_refinement: bool = True
     confidence_threshold: float = 0.5
     region_ids: list[str] | None = None
 

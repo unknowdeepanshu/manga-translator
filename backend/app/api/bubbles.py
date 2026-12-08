@@ -19,6 +19,7 @@ _BUBBLE_COLORS = {
     "speech_bubble": (60, 210, 105),
     "narration_box": (35, 175, 245),
     "sound_effect": (220, 95, 220),
+    "page_number": (120, 120, 220),
     "unknown": (160, 160, 160),
 }
 
@@ -42,6 +43,36 @@ def _visualize_bubbles(image, bubbles):
             cv2.LINE_AA,
         )
     return output
+
+
+def _sync_ocr_speech_filter(
+    image_id: str,
+    matched_regions: list[dict],
+    speech_bubbles_only: bool,
+) -> None:
+    ocr = store.load_json(image_id, "ocr.json")
+    if not ocr or not ocr.get("regions"):
+        return
+    by_id = {
+        region.get("region_id"): region
+        for region in matched_regions
+        if region.get("region_id")
+    }
+    for region in ocr["regions"]:
+        matched = by_id.get(region.get("region_id"))
+        if not matched:
+            continue
+        region["bubble_id"] = matched.get("bubble_id")
+        region["bubble_type"] = matched.get("bubble_type", "unknown")
+        region["region_type"] = matched.get("region_type", "unknown")
+        if speech_bubbles_only:
+            is_speech = (
+                matched.get("region_type") == "speech_bubble"
+                and matched.get("bubble_id") is not None
+            )
+            region["enabled"] = is_speech
+            matched["enabled"] = is_speech
+    store.save_json(image_id, "ocr.json", ocr)
 
 
 def _normalize_bubbles(payload_bubbles, existing_bubbles):
@@ -95,6 +126,7 @@ def _normalize_bubbles(payload_bubbles, existing_bubbles):
         raise HTTPException(400, "Bubble IDs must be unique.")
     return normalized
 
+
 @router.post("/bubbles/detect")
 def bubbles_detect(payload: dict):
     image_id = payload.get("image_id")
@@ -107,10 +139,44 @@ def bubbles_detect(payload: dict):
     t0 = timed()
     image = read_image_bgr(meta["original_path"])
     ocr = store.load_json(image_id, "ocr.json") or store.load_json(image_id, "detection.json")
-    regions = (ocr or {}).get("regions") or []
-    bubbles, warnings = detect_bubbles(image, regions)
-    matched, match_warnings = match_regions_to_bubbles(regions, bubbles)
+    regions = list((ocr or {}).get("regions") or [])
+    speech_bubbles_only = bool(payload.get("speech_bubbles_only", True))
+    diagnostics = {}
+    output_dir = store.output_dir(image_id)
+    debug_images = {}
+
+    def save_debug_image(name, debug_image):
+        image_name = f"bubble_debug_{name}.png"
+        write_image(output_dir / image_name, debug_image)
+        debug_images[name] = store.artifact_url(image_id, image_name)
+
+    bubbles, warnings = detect_bubbles(
+        image,
+        regions,
+        diagnostics=diagnostics,
+        debug_callback=save_debug_image,
+        speech_bubbles_only=speech_bubbles_only,
+    )
+    matched, match_warnings = match_regions_to_bubbles(
+        regions,
+        bubbles,
+        diagnostics=diagnostics,
+        image_shape=image.shape[:2],
+    )
+    if speech_bubbles_only and regions:
+        bubbles = [b for b in bubbles if b.get("matched_region_ids")]
+        id_remap = {}
+        for idx, b in enumerate(bubbles):
+            new_id = f"bub_{idx:03d}"
+            id_remap[b["bubble_id"]] = new_id
+            b["bubble_id"] = new_id
+        for r in matched:
+            if r.get("bubble_id") in id_remap:
+                r["bubble_id"] = id_remap[r["bubble_id"]]
+        diagnostics["final_bubble_count"] = len(bubbles)
     warnings.extend(match_warnings)
+    if payload.get("sync_ocr_enabled", True):
+        _sync_ocr_speech_filter(image_id, matched, speech_bubbles_only)
     vis = _visualize_bubbles(image, bubbles)
     write_image(store.output_dir(image_id) / "bubbles_vis.png", vis)
     elapsed = round((timed() - t0) * 1000, 1)
@@ -118,7 +184,10 @@ def bubbles_detect(payload: dict):
         "image_id": image_id,
         "bubbles": bubbles,
         "matched_regions": matched,
+        "speech_bubbles_only": speech_bubbles_only,
         "warnings": warnings,
+        "diagnostics": diagnostics,
+        "debug_image_urls": debug_images,
         "elapsed_ms": elapsed,
         "visualization_url": store.artifact_url(image_id, "bubbles_vis.png"),
     }
@@ -140,16 +209,24 @@ def bubbles_update(payload: dict):
         ocr = store.load_json(image_id, "ocr.json") or store.load_json(
             image_id, "detection.json"
         ) or {}
-        regions, warnings = match_regions_to_bubbles(
-            ocr.get("regions", []), existing["bubbles"]
-        )
-        existing["matched_regions"] = regions
-        existing["warnings"] = warnings
         try:
             meta = store.load_meta(image_id)
         except FileNotFoundError as exc:
             raise HTTPException(404, str(exc)) from exc
-        vis = _visualize_bubbles(read_image_bgr(meta["original_path"]), existing["bubbles"])
+        image = read_image_bgr(meta["original_path"])
+        regions, warnings = match_regions_to_bubbles(
+            list(ocr.get("regions", [])),
+            existing["bubbles"],
+            image_shape=image.shape[:2],
+        )
+        speech_bubbles_only = bool(
+            payload.get("speech_bubbles_only", existing.get("speech_bubbles_only", True))
+        )
+        if payload.get("sync_ocr_enabled", True):
+            _sync_ocr_speech_filter(image_id, regions, speech_bubbles_only)
+        existing["matched_regions"] = regions
+        existing["warnings"] = warnings
+        vis = _visualize_bubbles(image, existing["bubbles"])
         write_image(store.output_dir(image_id) / "bubbles_vis.png", vis)
         existing["visualization_url"] = store.artifact_url(image_id, "bubbles_vis.png")
     store.save_json(image_id, "bubbles.json", existing)

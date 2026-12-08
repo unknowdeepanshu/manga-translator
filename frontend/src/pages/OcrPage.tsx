@@ -16,6 +16,7 @@ export function OcrPage() {
   const language = languageOverride || currentImage?.source_lang || 'ja'
   const [usePreprocessed, setUsePreprocessed] = useState(false)
   const [retryLowConfidence, setRetryLowConfidence] = useState(true)
+  const [bubbleRefinement, setBubbleRefinement] = useState(true)
   const [drawing, setDrawing] = useState(false)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
@@ -30,7 +31,7 @@ export function OcrPage() {
     setSuccess('')
     const started = performance.now()
     try {
-      const data = await runOcr(currentImage.image_id, language, usePreprocessed, retryLowConfidence)
+      const data = await runOcr(currentImage.image_id, language, usePreprocessed, retryLowConfidence, bubbleRefinement)
       setStoredResult(data)
       if (currentImage.source_lang !== data.language) {
         setCurrentImage({ ...currentImage, source_lang: data.language })
@@ -108,6 +109,7 @@ export function OcrPage() {
             </div>
             <label className="check-option"><input type="checkbox" checked={usePreprocessed} onChange={(event) => setUsePreprocessed(event.target.checked)} />Use saved preprocessed image</label>
             <label className="check-option"><input type="checkbox" checked={retryLowConfidence} onChange={(event) => setRetryLowConfidence(event.target.checked)} />Retry low-confidence regions</label>
+            <label className="check-option"><input type="checkbox" checked={bubbleRefinement} onChange={(event) => setBubbleRefinement(event.target.checked)} />Refine speech-bubble text</label>
             <span className="toolbar-image"><ScanText size={14} />{currentImage.filename}</span>
           </section>
 
@@ -140,6 +142,12 @@ export function OcrPage() {
                 {result && <span className={`confidence-summary${result.low_confidence_count ? ' attention' : ''}`}>{result.low_confidence_count} needs review</span>}
               </div>
               {result?.warnings?.length ? <div className="notice notice-warning compact">{result.warnings.join(' ')}</div> : null}
+              {result?.bubble_refinement?.enabled ? (
+                <div className="notice notice-info compact">
+                  <strong>Speech-bubble OCR</strong>
+                  <p>{result.bubble_refinement.bubbles_refined} of {result.bubble_refinement.bubbles_considered} balloon(s) refined · {result.bubble_refinement.regions_updated} line(s) improved · {result.bubble_refinement.regions_added} recovered · {result.bubble_refinement.elapsed_ms} ms</p>
+                </div>
+              ) : null}
               {result?.regions.length ? (
                 <div className="ocr-region-list">
                   {result.regions.map((region, index) => (

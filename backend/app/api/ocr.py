@@ -1,9 +1,17 @@
 from __future__ import annotations
 
+import logging
+
 from fastapi import APIRouter, HTTPException
 
 from app.api.language import detect_language_for_image
 from app.schemas.ocr import ManualRegionRequest, OcrCorrectionRequest, OcrOptions
+from app.services.bubble_detector import detect_bubbles
+from app.services.bubble_ocr import (
+    is_weak_text,
+    refine_ocr_with_bubbles,
+    text_quality,
+)
 from app.services.image_composer import debug_overlay
 from app.services.image_preprocessing import ocr_variants
 from app.services.ocr_engine import recognize_image
@@ -12,6 +20,8 @@ from app.storage.local_storage import new_id, store, timed
 from app.utils.geometry import bbox_to_polygon, polygon_to_bbox, text_orientation
 from app.utils.image_utils import read_image_bgr, write_image
 from app.utils.language_utils import normalize_source_lang
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter()
 
@@ -30,6 +40,114 @@ def _status(conf: float, threshold: float, text: str) -> str:
     if conf < threshold:
         return "low_confidence"
     return "ok"
+
+
+def _merge_ocr_lines(
+    results: list[dict], orientation: str, language: str
+) -> tuple[str, float]:
+    """Join every line/fragment returned for one crop in reading order.
+
+    The previous retry kept only the single most confident fragment, which
+    truncated multi-line names and dialogue.  This keeps the whole crop result.
+    """
+    items: list[tuple[list[int], str, float]] = []
+    for result in results:
+        text = (result.get("text") or "").strip()
+        if not text:
+            continue
+        polygon = result.get("polygon") or []
+        try:
+            bbox = polygon_to_bbox(polygon) if polygon else [0, 0, 0, 0]
+        except (TypeError, ValueError):
+            bbox = [0, 0, 0, 0]
+        items.append((bbox, text, float(result.get("confidence") or 0.0)))
+    if not items:
+        return "", 0.0
+    if orientation == "vertical":
+        items.sort(key=lambda item: (-item[0][0], item[0][1]))
+    else:
+        items.sort(key=lambda item: (item[0][1], item[0][0]))
+    # Drop a fragment that is only a substring of a longer fragment.
+    filtered: list[tuple[list[int], str, float]] = []
+    for item in sorted(items, key=lambda value: len(value[1]), reverse=True):
+        if any(item[1] != other[1] and item[1] in other[1] for other in items):
+            continue
+        filtered.append(item)
+    if orientation == "vertical":
+        filtered.sort(key=lambda item: (-item[0][0], item[0][1]))
+    else:
+        filtered.sort(key=lambda item: (item[0][1], item[0][0]))
+    separator = (
+        " "
+        if language == "en"
+        or any(char.isascii() and char.isalpha() for _, text, _ in filtered for char in text)
+        else ""
+    )
+    text = separator.join(item[1] for item in filtered)
+    weights = [max(1, len(item[1])) for item in filtered]
+    confidence = sum(
+        item[2] * weight for item, weight in zip(filtered, weights)
+    ) / max(1, sum(weights))
+    return text, confidence
+
+
+def _retry_score(text: str, confidence: float, language: str) -> float:
+    if not text:
+        return 0.0
+    quality = text_quality(text, language)
+    return confidence * quality * min(len(text), 24)
+
+
+def _needs_region_retry(
+    text: str, confidence: float, status: str, language: str, threshold: float
+) -> bool:
+    if status in ("failed", "low_confidence"):
+        return True
+    if confidence < max(0.75, threshold):
+        return True
+    return is_weak_text(text, language)
+
+
+def _retry_region(
+    image,
+    polygon: list[list[float]],
+    language: str,
+    text: str,
+    confidence: float,
+) -> tuple[str, float, str]:
+    crop = crop_polygon(image, polygon, pad=6)
+    if crop.size == 0:
+        return text, confidence, "original"
+    orientation = text_orientation(polygon)
+    best_text, best_confidence, best_variant = text, confidence, "original"
+    best_score = _retry_score(text, confidence, language)
+    for name, variant_image in ocr_variants(crop).items():
+        try:
+            retry = recognize_image(variant_image, language)
+        except Exception:  # noqa: BLE001
+            continue
+        candidate_text, candidate_confidence = _merge_ocr_lines(
+            retry, orientation, language
+        )
+        if not candidate_text:
+            continue
+        score = _retry_score(candidate_text, candidate_confidence, language)
+        # Require a clear improvement.  This stops a confident-looking short
+        # fragment from replacing a correct full line.
+        if score > best_score * 1.08 or (best_score <= 0 < score):
+            logger.debug(
+                "region retry accepted variant=%s %r(%.3f) -> %r(%.3f)",
+                name,
+                best_text,
+                best_confidence,
+                candidate_text,
+                candidate_confidence,
+            )
+            best_text = candidate_text
+            best_confidence = candidate_confidence
+            best_variant = name
+            best_score = score
+    return best_text, best_confidence, best_variant
 
 
 @router.post("/ocr")
@@ -73,47 +191,92 @@ def run_ocr(options: OcrOptions):
         list(language_detection.get("warnings", [])) if language_detection else []
     )
 
-    regions = []
+    # Keep everything in the coordinate space of the image that was actually
+    # passed to OCR.  The preprocessing step may have resized or rotated it.
+    working: list[dict] = []
     for i, item in enumerate(raw):
-        poly = item["polygon"]
+        poly = item.get("polygon") or []
+        if len(poly) < 3:
+            continue
         text = (item.get("text") or "").strip()
-        conf = float(item.get("confidence") or 0.0)
-        status = _status(conf, options.confidence_threshold, text)
-        variant = "original"
-        if options.retry_low_confidence and status in ("low_confidence", "failed"):
-            crop = crop_polygon(image, poly, pad=6)
-            best = (conf, text, "original")
-            for name, variant_img in ocr_variants(crop).items():
-                try:
-                    retry = recognize_image(variant_img, lang)
-                except Exception:
-                    continue
-                if not retry:
-                    continue
-                cand = max(retry, key=lambda r: float(r.get("confidence") or 0))
-                score = float(cand.get("confidence") or 0)
-                if score > best[0]:
-                    best = (score, (cand.get("text") or "").strip(), name)
-            conf, text, variant = best
-            status = _status(conf, options.confidence_threshold, text)
-            if variant != "original":
-                warnings.append(f"det_{i:03d} improved with preprocess '{variant}'")
-        original_poly = [
-            [float(point[0]) * scale_x, float(point[1]) * scale_y]
-            for point in poly
-        ]
-        regions.append(
+        confidence = float(item.get("confidence") or 0.0)
+        working.append(
             {
                 "region_id": f"ocr_{i:03d}",
                 "text": text,
-                "bbox": polygon_to_bbox(original_poly),
-                "polygon": original_poly,
-                "confidence": conf,
+                "bbox": polygon_to_bbox(poly),
+                "polygon": [[float(point[0]), float(point[1])] for point in poly],
+                "confidence": confidence,
                 "orientation": text_orientation(poly),
                 "language": lang,
-                "status": status,
+                "status": _status(confidence, options.confidence_threshold, text),
                 "enabled": True,
-                "preprocess_variant": variant,
+                "preprocess_variant": "original",
+            }
+        )
+
+    bubbles: list[dict] = []
+    bubble_diagnostics = None
+    if options.bubble_refinement and not options.region_ids:
+        try:
+            bubbles, bubble_warnings = detect_bubbles(image, working)
+            warnings.extend(bubble_warnings)
+            working, refine_warnings, bubble_diagnostics = refine_ocr_with_bubbles(
+                image, working, bubbles, lang, options.confidence_threshold
+            )
+            warnings.extend(refine_warnings)
+        except Exception as exc:  # noqa: BLE001
+            warnings.append(f"Speech-bubble OCR refinement was skipped: {exc}")
+
+    bubble_region_ids = set(
+        (bubble_diagnostics or {}).get("handled_region_ids") or []
+    )
+    if options.retry_low_confidence:
+        for region in working:
+            if options.bubble_refinement and region["region_id"] in bubble_region_ids:
+                # Bubble crops already retried this line with balloon context.
+                continue
+            if not _needs_region_retry(
+                region.get("text") or "",
+                float(region.get("confidence") or 0.0),
+                region.get("status") or "",
+                lang,
+                options.confidence_threshold,
+            ):
+                continue
+            text, confidence, variant = _retry_region(
+                image,
+                region["polygon"],
+                lang,
+                region.get("text") or "",
+                float(region.get("confidence") or 0.0),
+            )
+            if variant != "original" and text != (region.get("text") or ""):
+                warnings.append(
+                    f"{region['region_id']} improved with preprocess '{variant}': "
+                    f"{region.get('text')!r} -> {text!r}"
+                )
+            region["text"] = text
+            region["confidence"] = confidence
+            region["preprocess_variant"] = variant
+            region["status"] = _status(confidence, options.confidence_threshold, text)
+
+    regions = []
+    for region in working:
+        original_poly = [
+            [float(point[0]) * scale_x, float(point[1]) * scale_y]
+            for point in region["polygon"]
+        ]
+        regions.append(
+            {
+                **region,
+                "bbox": polygon_to_bbox(original_poly),
+                "polygon": original_poly,
+                "status": _status(
+                    float(region.get("confidence") or 0.0),
+                    options.confidence_threshold,
+                    region.get("text") or "",
+                ),
             }
         )
 
@@ -136,6 +299,7 @@ def run_ocr(options: OcrOptions):
         "language": lang,
         "low_confidence_count": low,
         "warnings": warnings,
+        "bubble_refinement": bubble_diagnostics,
         "language_detection": (
             {key: value for key, value in language_detection.items() if key != "regions"}
             if language_detection

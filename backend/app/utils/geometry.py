@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import math
-from typing import Iterable, Sequence
+from typing import Any, Iterable, Sequence
 
 import cv2
 import numpy as np
@@ -154,3 +154,82 @@ def offset_polygon(polygon: Polygon, dx: float, dy: float) -> list[list[float]]:
 
 def flatten_points(polygons: Iterable[Polygon]) -> list[list[float]]:
     return [[float(p[0]), float(p[1])] for poly in polygons for p in poly]
+
+
+def sort_regions_reading_order(
+    items: Sequence[Any],
+    orientation: str = "horizontal",
+    bbox_getter=None,
+) -> list[Any]:
+    """Order text regions by reading order with column/line grouping.
+
+    Vertical manga columns are grouped by overlapping/nearby X centers and
+    ordered right-to-left, then top-to-bottom within each column. Horizontal
+    lines are grouped by Y centers and ordered top-to-bottom, then left-to-right.
+    """
+    if len(items) <= 1:
+        return list(items)
+    getter = bbox_getter or (lambda item: item["bbox"])
+    entries: list[tuple[Any, list[float]]] = []
+    for item in items:
+        bbox = getter(item)
+        if not bbox or len(bbox) < 4:
+            entries.append((item, [0.0, 0.0, 0.0, 0.0]))
+        else:
+            entries.append((item, [float(v) for v in bbox[:4]]))
+
+    if orientation == "vertical":
+        widths = sorted(max(1.0, b[2]) for _, b in entries)
+        median_w = widths[len(widths) // 2] if widths else 16.0
+        # Sort right-to-left first so column clustering starts from the rightmost column.
+        entries.sort(key=lambda pair: (-(pair[1][0] + pair[1][2] / 2.0), pair[1][1]))
+        columns: list[list[tuple[Any, list[float]]]] = []
+        for entry in entries:
+            bx, _by, bw, _bh = entry[1]
+            cx = bx + bw / 2.0
+            placed = False
+            for col in columns:
+                col_x0 = min(b[0] for _, b in col)
+                col_x1 = max(b[0] + b[2] for _, b in col)
+                col_cx = (col_x0 + col_x1) / 2.0
+                x_overlap = min(bx + bw, col_x1) - max(bx, col_x0)
+                min_w = max(1.0, min(bw, col_x1 - col_x0))
+                if x_overlap >= min_w * 0.35 or abs(cx - col_cx) <= max(4.0, median_w * 0.55):
+                    col.append(entry)
+                    placed = True
+                    break
+            if not placed:
+                columns.append([entry])
+        columns.sort(key=lambda col: -sum(b[0] + b[2] / 2.0 for _, b in col) / len(col))
+        ordered: list[Any] = []
+        for col in columns:
+            col.sort(key=lambda pair: (pair[1][1], -pair[1][0]))
+            ordered.extend(item for item, _ in col)
+        return ordered
+
+    heights = sorted(max(1.0, b[3]) for _, b in entries)
+    median_h = heights[len(heights) // 2] if heights else 16.0
+    entries.sort(key=lambda pair: (pair[1][1] + pair[1][3] / 2.0, pair[1][0]))
+    rows: list[list[tuple[Any, list[float]]]] = []
+    for entry in entries:
+        _bx, by, _bw, bh = entry[1]
+        cy = by + bh / 2.0
+        placed = False
+        for row in rows:
+            row_y0 = min(b[1] for _, b in row)
+            row_y1 = max(b[1] + b[3] for _, b in row)
+            row_cy = (row_y0 + row_y1) / 2.0
+            y_overlap = min(by + bh, row_y1) - max(by, row_y0)
+            min_h = max(1.0, min(bh, row_y1 - row_y0))
+            if y_overlap >= min_h * 0.35 or abs(cy - row_cy) <= max(4.0, median_h * 0.55):
+                row.append(entry)
+                placed = True
+                break
+        if not placed:
+            rows.append([entry])
+    rows.sort(key=lambda row: sum(b[1] + b[3] / 2.0 for _, b in row) / len(row))
+    ordered = []
+    for row in rows:
+        row.sort(key=lambda pair: (pair[1][0], pair[1][1]))
+        ordered.extend(item for item, _ in row)
+    return ordered

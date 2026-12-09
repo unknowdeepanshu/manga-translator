@@ -7,6 +7,7 @@ from typing import Any
 import cv2
 import numpy as np
 
+from app.services.bubble_text_mask import bubble_text_additions, solid_artwork_mask
 from app.services.text_segmentation import letter_mask_and_expansion
 from app.utils.geometry import bbox_to_polygon, polygon_area, polygon_to_bbox
 
@@ -88,6 +89,7 @@ def build_text_mask(
     adaptive_expansion: bool = True,
     protected_polygons: list[list[list[float]]] | None = None,
     diagnostics: list[dict[str, Any]] | None = None,
+    bubbles: list[dict[str, Any]] | None = None,
 ) -> np.ndarray:
     if image_bgr.ndim != 3 or image_bgr.shape[2] != 3:
         raise ValueError("Expected a three-channel BGR image.")
@@ -152,6 +154,30 @@ def build_text_mask(
                 }
             )
 
+    if bubbles:
+        # Complete the mask balloon by balloon: lettering that OCR boxes clip or
+        # miss (furigana, punctuation, thin strokes, undetected columns).
+        additions, bubble_report = bubble_text_additions(
+            image_bgr, bubbles, [item[0] for item in valid], expand_px=int(expand_px)
+        )
+        before = int(cv2.countNonZero(mask))
+        mask = cv2.bitwise_or(mask, additions)
+        # Drawn figures poking into the balloon are never lettering.
+        figure = solid_artwork_mask(
+            image_bgr, bubbles, [item[0] for item in valid]
+        )
+        removed_artwork = int(cv2.countNonZero(cv2.bitwise_and(mask, figure)))
+        mask[figure > 0] = 0
+        if diagnostics is not None:
+            diagnostics.append(
+                {
+                    "bubble_completion": bubble_report,
+                    "ocr_mask_pixels": before,
+                    "bubble_added_pixels": int(cv2.countNonZero(mask)) - before,
+                    "artwork_pixels_kept_out_of_mask": removed_artwork,
+                }
+            )
+
     if protected_polygons:
         protected = np.zeros_like(mask)
         thickness = max(1, min(5, expand_px * 2 + 1))
@@ -170,9 +196,78 @@ def build_text_mask(
                 color=255,
                 thickness=thickness,
             )
+        # The guard exists to keep the drawn balloon outline.  It must never
+        # protect lettering: pixels inside an OCR polygon are always removable,
+        # otherwise a jagged or slightly-off outline leaves chunks of text.
+        lettering = np.zeros_like(mask)
+        for _region, polygon, _bbox in valid:
+            cv2.fillPoly(
+                lettering, [np.rint(np.asarray(polygon)).astype(np.int32)], 255
+            )
+        protected[lettering > 0] = 0
         mask[protected > 0] = 0
 
     return np.where(mask > 0, 255, 0).astype(np.uint8)
+
+
+def bubble_fill_hints(
+    image_bgr: np.ndarray,
+    bubbles: list[dict[str, Any]],
+    regions: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Per-balloon background colour, measured from the balloon's own paper.
+
+    Text removal otherwise guesses the colour from a thin ring around each
+    stroke.  Next to the balloon outline that ring contains black ink, the
+    guess fails and the brush smears.  Using the balloon interior (excluding
+    lettering and ink) gives the right fill for white, toned and black balloons.
+    """
+    height, width = image_bgr.shape[:2]
+    gray = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2GRAY)
+    lettering = np.zeros((height, width), dtype=np.uint8)
+    for region in regions:
+        polygon = _region_polygon(region)
+        if polygon:
+            cv2.fillPoly(lettering, [np.rint(np.asarray(polygon)).astype(np.int32)], 255)
+    lettering = cv2.dilate(lettering, np.ones((5, 5), np.uint8))
+    hints: list[dict[str, Any]] = []
+    for bubble in bubbles:
+        kind = bubble.get("kind", bubble.get("bubble_type"))
+        polygon = bubble.get("interior_polygon") or bubble.get("polygon")
+        if kind not in ("speech_bubble", "narration_box") or not polygon or len(polygon) < 3:
+            continue
+        points = np.rint(np.asarray(polygon, dtype=np.float64)).astype(np.int32)
+        points[:, 0] = np.clip(points[:, 0], 0, width - 1)
+        points[:, 1] = np.clip(points[:, 1], 0, height - 1)
+        x, y, w, h = cv2.boundingRect(points)
+        if w < 6 or h < 6:
+            continue
+        mask = np.zeros((h, w), dtype=np.uint8)
+        cv2.fillPoly(mask, [points - [x, y]], 255)
+        mask = cv2.erode(mask, np.ones((7, 7), np.uint8))  # stay off the outline
+        gray_roi = gray[y : y + h, x : x + w]
+        paper = cv2.bitwise_and(mask, cv2.bitwise_not(lettering[y : y + h, x : x + w]))
+        dark_balloon = (bubble.get("polarity") or "light") == "dark"
+        if dark_balloon:
+            paper[gray_roi > 110] = 0  # white lettering/ink inside a black balloon
+        else:
+            paper[gray_roi < 120] = 0  # ink and lettering inside a white balloon
+        values = gray_roi[paper > 0]
+        if values.size < 30:
+            continue
+        low, high = np.percentile(values, [5, 95])
+        if float(high - low) > 40.0:
+            continue  # textured interior: let the inpainter handle it
+        color = np.median(image_bgr[y : y + h, x : x + w][paper > 0], axis=0).astype(np.uint8)
+        hints.append(
+            {
+                "polygon": points,
+                "color": color,
+                "area": float(cv2.contourArea(points)),
+                "bubble_id": bubble.get("bubble_id"),
+            }
+        )
+    return hints
 
 
 def remove_text(
@@ -181,6 +276,7 @@ def remove_text(
     method: str = "telea",
     radius: int = 3,
     diagnostics: list[dict[str, Any]] | None = None,
+    fill_hints: list[dict[str, Any]] | None = None,
 ) -> tuple[np.ndarray, list[str]]:
     if image_bgr.ndim != 3 or image_bgr.shape[2] != 3:
         raise ValueError("Expected a three-channel BGR image.")
@@ -258,7 +354,7 @@ def remove_text(
 
     flag = cv2.INPAINT_TELEA if actual_method == "telea" else cv2.INPAINT_NS
     output, components, effective_radii = _opencv_inpaint(
-        image_bgr, binary_mask, int(radius), flag
+        image_bgr, binary_mask, int(radius), flag, fill_hints
     )
     validation = _validate_restoration(image_bgr, output, binary_mask)
     if validation["status"] != "clean":
@@ -349,6 +445,7 @@ def _opencv_inpaint(
     binary_mask: np.ndarray,
     radius: int,
     flag: int,
+    fill_hints: list[dict[str, Any]] | None = None,
 ) -> tuple[np.ndarray, list[dict[str, Any]], list[int]]:
     component_count, labels, stats, _ = cv2.connectedComponentsWithStats(
         binary_mask, connectivity=8
@@ -399,6 +496,21 @@ def _opencv_inpaint(
                     ).astype(np.uint8)
                     source_patch[component_mask > 0] = fill_color
                     filled_uniformly = True
+        used_bubble_color = False
+        if not filled_uniformly and fill_hints:
+            ys, xs = np.nonzero(labels[y : y + component_height, x : x + component_width] == label)
+            centre = (float(x + xs.mean()), float(y + ys.mean())) if xs.size else None
+            if centre is not None:
+                owners = [
+                    hint
+                    for hint in fill_hints
+                    if cv2.pointPolygonTest(hint["polygon"], centre, False) >= 0
+                ]
+                if owners:
+                    owner = min(owners, key=lambda hint: hint["area"])
+                    source_patch[component_mask > 0] = owner["color"]
+                    filled_uniformly = True
+                    used_bubble_color = True
         if not filled_uniformly:
             restored_patch = cv2.inpaint(
                 source_patch, component_mask, effective_radius, flag
@@ -410,7 +522,11 @@ def _opencv_inpaint(
                 "bbox": [int(x), int(y), int(component_width), int(component_height)],
                 "mask_pixels": int(pixels),
                 "radius": effective_radius,
-                "restoration": "local_background" if filled_uniformly else "inpaint",
+                "restoration": (
+                    "bubble_background"
+                    if used_bubble_color
+                    else "local_background" if filled_uniformly else "inpaint"
+                ),
             }
         )
     return output, components, effective_radii

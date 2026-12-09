@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import cv2
+import numpy as np
 from fastapi import APIRouter, HTTPException
 
 from app.schemas.text_removal import TextRemovalRequest
 from app.services.text_remover import (
     _mask_overlay,
+    bubble_fill_hints,
     build_text_mask,
     compare_inpainting_methods,
     remove_text,
@@ -27,6 +29,7 @@ def text_removal(req: TextRemovalRequest):
     if not ocr or not ocr.get("regions"):
         raise HTTPException(400, "Run detection or OCR first so text regions exist.")
     regions = list(ocr["regions"])
+    excluded_regions: list[dict] = []
     if req.region_ids is not None:
         allow = set(req.region_ids)
         found = {r.get("region_id") for r in regions if r.get("region_id") in allow}
@@ -35,7 +38,26 @@ def text_removal(req: TextRemovalRequest):
             raise HTTPException(
                 400, f"Unknown text region ID(s): {', '.join(sorted(missing))}"
             )
+        for r in regions:
+            if r.get("region_id") not in allow:
+                excluded_regions.append(
+                    {"region_id": r.get("region_id"), "reason": "not_selected"}
+                )
         regions = [r for r in regions if r.get("region_id") in allow]
+    for r in regions:
+        if not r.get("enabled", True):
+            excluded_regions.append(
+                {
+                    "region_id": r.get("region_id"),
+                    "reason": "disabled"
+                    + (
+                        f" ({r.get('region_type')})"
+                        if r.get("region_type") not in (None, "", "speech_bubble")
+                        else " (no reliable speech-bubble match)"
+                    ),
+                    "text": (r.get("text") or "")[:20],
+                }
+            )
     regions = [r for r in regions if r.get("enabled", True)]
     if not regions:
         raise HTTPException(400, "Select at least one enabled text region.")
@@ -59,8 +81,22 @@ def text_removal(req: TextRemovalRequest):
             in ("speech_bubble", "narration_box")
             and bubble.get("polygon")
         ]
+    fill_hints = bubble_fill_hints(image, bubbles.get("bubbles", []), regions)
+    balloons = [
+        bubble
+        for bubble in bubbles.get("bubbles", [])
+        if bubble.get("kind", bubble.get("bubble_type")) in ("speech_bubble", "narration_box")
+        and bubble.get("polygon")
+    ]
     diagnostics: list[dict] = []
     try:
+        ocr_only_mask = build_text_mask(
+            image,
+            regions,
+            expand_px=req.expand_px,
+            adaptive_expansion=req.adaptive_expansion,
+            protected_polygons=protected_polygons,
+        )
         mask = build_text_mask(
             image,
             regions,
@@ -68,6 +104,7 @@ def text_removal(req: TextRemovalRequest):
             adaptive_expansion=req.adaptive_expansion,
             protected_polygons=protected_polygons,
             diagnostics=diagnostics,
+            bubbles=balloons,
         )
         restored, warnings = remove_text(
             image,
@@ -75,6 +112,7 @@ def text_removal(req: TextRemovalRequest):
             method=req.method,
             radius=req.inpaint_radius,
             diagnostics=diagnostics,
+            fill_hints=fill_hints,
         )
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
@@ -100,6 +138,22 @@ def text_removal(req: TextRemovalRequest):
     write_image(output_dir / "mask.png", cv2_gray_to_bgr(mask))
     write_image(output_dir / "mask_overlay.png", mask_overlay)
     write_image(output_dir / "removed.png", restored)
+    # Debug views: OCR polygons, per-source masks.
+    boxes_view = image.copy()
+    for region in regions:
+        polygon = region.get("polygon")
+        if polygon and len(polygon) >= 3:
+            cv2.polylines(
+                boxes_view,
+                [np.rint(np.asarray(polygon)).astype(np.int32)],
+                True,
+                (0, 200, 255),
+                1,
+            )
+    write_image(output_dir / "ocr_regions.png", boxes_view)
+    write_image(output_dir / "mask_ocr_only.png", cv2_gray_to_bgr(ocr_only_mask))
+    added_only = cv2.bitwise_and(mask, cv2.bitwise_not(ocr_only_mask))
+    write_image(output_dir / "mask_bubble_added.png", cv2_gray_to_bgr(added_only))
 
     comparison: list[dict] = []
     recommended_method: str | None = None
@@ -171,6 +225,20 @@ def text_removal(req: TextRemovalRequest):
         "elapsed_ms": elapsed,
         "warnings": warnings,
         "region_count": len(regions),
+        "excluded_regions": excluded_regions,
+        "bubble_completion": next(
+            (d["bubble_completion"] for d in diagnostics if "bubble_completion" in d), []
+        ),
+        "ocr_mask_pixels": int(ocr_only_mask.astype(bool).sum()),
+        "bubble_added_pixels": int(added_only.astype(bool).sum()),
+        "debug_urls": {
+            "ocr_regions": store.artifact_url(req.image_id, "ocr_regions.png"),
+            "mask_ocr_only": store.artifact_url(req.image_id, "mask_ocr_only.png"),
+            "mask_bubble_added": store.artifact_url(req.image_id, "mask_bubble_added.png"),
+            "mask_final": store.artifact_url(req.image_id, "mask.png"),
+            "mask_overlay": store.artifact_url(req.image_id, "mask_overlay.png"),
+            "removed": store.artifact_url(req.image_id, "removed.png"),
+        },
     }
     store.save_json(req.image_id, "text_removal.json", result)
     store.bump_stat("text_removal", elapsed)

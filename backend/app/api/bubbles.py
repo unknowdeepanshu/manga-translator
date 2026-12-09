@@ -4,6 +4,7 @@ import cv2
 import numpy as np
 from fastapi import APIRouter, HTTPException
 
+from app.services.panel_detector import detect_panels
 from app.services.bubble_detector import (
     REGION_TYPES,
     detect_bubbles,
@@ -150,30 +151,25 @@ def bubbles_detect(payload: dict):
         write_image(output_dir / image_name, debug_image)
         debug_images[name] = store.artifact_url(image_id, image_name)
 
+    try:
+        panel_boxes = [list(p["bbox"]) for p in detect_panels(image)[0]]
+    except Exception:  # panel detection is only a hint; never block bubbles
+        panel_boxes = []
     bubbles, warnings = detect_bubbles(
         image,
         regions,
         diagnostics=diagnostics,
         debug_callback=save_debug_image,
         speech_bubbles_only=speech_bubbles_only,
+        panels=panel_boxes,
     )
     matched, match_warnings = match_regions_to_bubbles(
         regions,
         bubbles,
         diagnostics=diagnostics,
         image_shape=image.shape[:2],
+        image_bgr=image,
     )
-    if speech_bubbles_only and regions:
-        bubbles = [b for b in bubbles if b.get("matched_region_ids")]
-        id_remap = {}
-        for idx, b in enumerate(bubbles):
-            new_id = f"bub_{idx:03d}"
-            id_remap[b["bubble_id"]] = new_id
-            b["bubble_id"] = new_id
-        for r in matched:
-            if r.get("bubble_id") in id_remap:
-                r["bubble_id"] = id_remap[r["bubble_id"]]
-        diagnostics["final_bubble_count"] = len(bubbles)
     warnings.extend(match_warnings)
     if payload.get("sync_ocr_enabled", True):
         _sync_ocr_speech_filter(image_id, matched, speech_bubbles_only)
@@ -218,6 +214,7 @@ def bubbles_update(payload: dict):
             list(ocr.get("regions", [])),
             existing["bubbles"],
             image_shape=image.shape[:2],
+            image_bgr=image,
         )
         speech_bubbles_only = bool(
             payload.get("speech_bubbles_only", existing.get("speech_bubbles_only", True))

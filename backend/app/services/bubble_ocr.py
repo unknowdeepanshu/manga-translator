@@ -194,6 +194,14 @@ def _map_region(
     bbox_overlap = iou_bbox(bbox, bubble_bbox)
     if not center_inside and bbox_overlap < 0.20:
         return None
+    # A "line" as large as the whole balloon is its outline or the artwork
+    # behind it, never dialogue.
+    if bbox[2] * bbox[3] > 0.85 * max(1.0, float(bubble_bbox[2] * bubble_bbox[3])):
+        return None
+    # Only the part of a line that sits inside this balloon belongs to it:
+    # a line mostly outside is a neighbouring balloon, SFX or caption.
+    if not center_inside:
+        return None
     quality = _text_quality(text, language)
     if quality <= 0.0:
         return None
@@ -341,6 +349,203 @@ def _combine_candidates(
         "variant": best["variant"],
         "candidates": ordered,
     }
+
+
+def _match_region_to_bubble(
+    region: dict[str, Any], bubble: dict[str, Any], image_height: int, image_width: int
+) -> bool:
+    """Determine if a text region should be matched to a speech bubble.
+    
+    Uses multiple criteria:
+    1. Region center must be inside the bubble polygon
+    2. Region bbox must overlap with bubble bbox by at least 20%
+    3. For regions near the boundary, check if they have similar aspect ratios
+    4. Prioritize regions whose text is actually visible within the bubble
+    
+    Args:
+        region: OCR region dict with bbox/polygon/text
+        bubble: Bubble dict with bbox/interior_polygon
+        image_height: Original image height (for coordinate normalization)
+        image_width: Original image width (for coordinate normalization)
+        
+    Returns:
+        bool: True if region should match this bubble
+    """
+    # Get bubble interior polygon
+    bubble_int = bubble.get("interior_polygon") or bubble.get("polygon") or []
+    bubble_bbox = bubble.get("bbox") or []
+    
+    if len(bubble_bbox) != 4:
+        return False
+    
+    region_bbox = region.get("bbox") or []
+    if len(region_bbox) != 4:
+        return False
+    
+    # Criterion 1: Region center must be inside the bubble polygon
+    region_center = (region_bbox[0] + region_bbox[2] / 2, region_bbox[1] + region_bbox[3] / 2)
+    if not point_in_polygon(region_center, bubble_int):
+        return False
+    
+    # Criterion 2: Region bbox must overlap with bubble bbox by at least 20%
+    inter_w = max(0, min(region_bbox[0], region_bbox[0] + region_bbox[2]) - max(bubble_bbox[0], bubble_bbox[0]))
+    inter_h = max(0, min(region_bbox[1], region_bbox[1] + region_bbox[3]) - max(bubble_bbox[1], bubble_bbox[1]))
+    intersection = inter_w * inter_h
+    
+    if intersection <= 0:
+        return False
+    
+    region_area = max(1, region_bbox[2] * region_bbox[3])
+    overlap_ratio = intersection / region_area
+    
+    # Require significant overlap (at least 25% to be safe)
+    if overlap_ratio >= 0.25:
+        return True
+    
+    # Criterion 3: Boundary regions with similar aspect ratio might still belong
+    region_aspect = region_bbox[2] / max(1, region_bbox[3])
+    bubble_aspect = bubble_bbox[2] / max(1, bubble_bbox[3])
+    
+    if 0.5 <= region_aspect <= 3.0:
+        # Check if region is close to the actual text within the bubble (not just on border)
+        # Calculate distance from bubble edge to region center
+        from math import hypot as dist
+        
+        bubble_points = [np.array(bubble_int[i]) for i in range(len(bubble_int))]
+        closest_dist = float('inf')
+        for p1, p2 in zip(bubble_int[:-1], bubble_int[1:]):
+            mid_point = ((p1[0] + p2[0]) / 2, (p1[1] + p2[1]) / 2)
+            center_dist = dist(*region_center, *mid_point)
+            closest_dist = min(closest_dist, center_dist)
+        
+        # If region is close to bubble boundary but has reasonable text, still match
+        normalized_boundary = closest_dist / max(image_height / 100, image_width / 100)
+        if normalized_boundary < 0.3:
+            return True
+    
+    return False
+
+
+def _match_region_to_bubble(
+    region: dict[str, Any], bubble: dict[str, Any], image_height: int, image_width: int
+) -> bool:
+    """Determine if a text region should be matched to a speech bubble.
+    
+    Uses multiple criteria:
+    1. Region center must be inside the bubble polygon
+    2. Region bbox must overlap with bubble bbox by at least 20%
+    3. For regions near the boundary, check if they have similar aspect ratios
+    4. Prioritize regions whose text is actually visible within the bubble
+    
+    Args:
+        region: OCR region dict with bbox/polygon/text
+        bubble: Bubble dict with bbox/interior_polygon
+        image_height: Original image height (for coordinate normalization)
+        image_width: Original image width (for coordinate normalization)
+        
+    Returns:
+        bool: True if region should match this bubble
+    """
+    # Get bubble interior polygon or fallback to bounding box
+    bubble_int = bubble.get("interior_polygon") or []
+    if not bubble_int and "polygon" in bubble:
+        bubble_int = bubble["polygon"]
+    
+    if not bubble_int or len(bubble_int) < 3:
+        return False
+    
+    # Get bubble bbox (use interior polygon area if available, else bounding box of polygon)
+    bubble_bbox = bubble.get("bbox") or []
+    if len(bubble_bbox) != 4:
+        try:
+            from app.utils.geometry import polygon_to_bbox as compute_polygon_bbox
+            
+            bubble_bbox = polygon_to_bbox(bubble_int)
+        except Exception:
+            return False
+    
+    region_bbox = region.get("bbox") or []
+    if len(region_bbox) != 4:
+        return False
+    
+    # Criterion 1: Region center must be inside the bubble polygon
+    region_center = (region_bbox[0] + region_bbox[2] / 2, region_bbox[1] + region_bbox[3] / 2)
+    
+    try:
+        if not point_in_polygon(region_center, bubble_int):
+            return False
+    except Exception:
+        # Fallback to bbox-based containment check if point_in_polygon fails
+        center_x = region_bbox[0] + region_bbox[2] / 2
+        center_y = region_bbox[1] + region_bbox[3] / 2
+        
+        # Simple bounding box containment
+        return (bubble_bbox[0] <= center_x <= bubble_bbox[0] + bubble_bbox[2] and
+                bubble_bbox[1] <= center_y <= bubble_bbox[1] + bubble_bbox[3])
+    
+    # Criterion 2: Region bbox must overlap with bubble bbox by at least 20%
+    inter_w = max(0, min(region_bbox[0], region_bbox[0] + region_bbox[2]) - max(bubble_bbox[0], bubble_bbox[0]))
+    inter_h = max(0, min(region_bbox[1], region_bbox[1] + region_bbox[3]) - max(bubble_bbox[1], bubble_bbox[1]))
+    intersection = inter_w * inter_h
+    
+    if intersection <= 0:
+        return False
+    
+    region_area = max(1, region_bbox[2] * region_bbox[3])
+    overlap_ratio = intersection / region_area
+    
+    # Require significant overlap (at least 25% to be safe)
+    if overlap_ratio >= 0.25:
+        return True
+    
+    # Criterion 3: Boundary regions with similar aspect ratio might still belong
+    region_aspect = region_bbox[2] / max(1, region_bbox[3])
+    bubble_aspect = bubble_bbox[2] / max(1, bubble_bbox[3])
+    
+    # Check if both are roughly rectangular (aspect ratio between 0.3 and 3.0)
+    if 0.3 <= region_aspect <= 3.0 and 0.3 <= bubble_aspect <= 3.0:
+        # Calculate distance from region center to nearest point on bubble boundary
+        from math import hypot as dist
+        
+        closest_boundary_dist = float('inf')
+        for i in range(len(bubble_int) - 1):
+            p1 = np.array([float(bubble_int[i][0]), float(bubble_int[i][1])])
+            p2 = np.array([float(bubble_int[i + 1][0]), float(bubble_int[i + 1][1])])
+            
+            # Line segment from p1 to p2
+            line_segment = np.concatenate([p1, p2], axis=0)
+            region_center_arr = np.array(region_center)
+            
+            # Project point onto line segment
+            t = max(0, min(1, np.dot(region_center_arr - p1, p2 - p1) / np.dot(p2 - p1, p2 - p1)))
+            boundary_point = p1 + t * (p2 - p1)
+            
+            d = dist(*region_center, *boundary_point)
+            closest_boundary_dist = min(closest_boundary_dist, d)
+        
+        # Normalize distance to image size and check if region is close to boundary
+        normalized_distance = closest_boundary_dist / max(image_height / 200, image_width / 200)
+        
+        if normalized_distance < 0.35:
+            return True
+    
+    # Criterion 4: Region area should be significantly smaller than bubble area (typical for manga text inside bubbles)
+    region_area_pixels = max(1, region_bbox[2] * region_bbox[3])
+    bubble_area_pixels = max(1, bubble_bbox[2] * bubble_bbox[3])
+    
+    if bubble_area_pixels > region_area_pixels * 5:  # Text is typically much smaller than bubble
+        # Check if region is positioned within typical speech bubble boundaries (not corner corners)
+        margin_x = max(image_width / 20, 50)
+        margin_y = max(image_height / 20, 50)
+        
+        # Region should not be in extreme corners
+        region_left = region_bbox[0] - min(bubble_bbox[0], region_bbox[0]) + margin_x
+        region_top = region_bbox[1] - min(bubble_bbox[1], region_bbox[1]) + margin_y
+        
+        if region_left < image_width * 0.9 and region_top < image_height * 0.9:
+            return True
+    
+    return False
 
 
 def _should_replace(

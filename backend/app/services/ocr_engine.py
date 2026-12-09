@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import threading
 from typing import Any
 
@@ -7,6 +8,8 @@ import numpy as np
 
 from app.config import OCR_DEVICE
 from app.utils.language_utils import paddle_lang_code
+
+logger = logging.getLogger(__name__)
 
 _lock = threading.Lock()
 _ocr_cache: dict[str, Any] = {}
@@ -64,6 +67,101 @@ def get_ocr(lang: str | None):
         if code not in _loaded_info["engines"]:
             _loaded_info["engines"].append(code)
         return engine
+
+
+def _analyze_text_quality(text: str, confidence: float, image_info: dict[str, Any]) -> dict[str, Any]:
+        """Analyze text quality and add quality flags to the region.
+    
+        Analyzes text for common manga OCR issues:
+        - Punctuation noise (、 。 ー etc.)
+        - Mixed scripts that look suspicious
+        - Low confidence thresholds
+        - Text length anomalies
+    
+        Args:
+            text: Recognized text string
+            confidence: OCR confidence score
+            image_info: Original image dimensions for scale analysis
+        
+        Returns:
+            dict with additional quality fields:
+            - is_empty: boolean
+            - text_length: int
+            - has_punctuation_noise: boolean
+            - suspicious_scripts: list of script types detected
+            - low_confidence: boolean
+            - quality_score: float (0.0-1.0)
+        """
+        if not text or not isinstance(text, str):
+            return {
+                "is_empty": True,
+                "text_length": 0,
+                "has_punctuation_noise": False,
+                "suspicious_scripts": [],
+                "low_confidence": True,
+                "quality_score": 0.0,
+            }
+    
+        # Count different character types
+        cjk_count = sum(1 for ch in text if '\u3040' <= ch <= '\u30ff' or '\u3400' <= ch <= '\u4dbf')
+        kana_count = sum(1 for ch in text if '\u30a0' <= ch <= '\u30ff')
+        kokuji_count = sum(1 for ch in text if '\u4e00' <= ch <= '\u9fff')
+        latin_count = sum(1 for ch in text if ch.isascii() and ch.isalpha())
+        digit_count = sum(1 for ch in text if ch.isdigit())
+    
+        # Punctuation characters common in Japanese
+        punctuation = ['、', '。', '!', '?', ',', '-', 'ー', '〜', '『', '』', '（', '）', '[', ']', '「', '」', '·']
+        punct_count = sum(1 for ch in text if ch in punctuation)
+    
+        # Manga-specific suspicious patterns
+        vertical_hair = 0  # 「 
+        wave_dashes = text.count('—') + text.count('–')
+        single_char = (text_length := len(text)) == 1
+    
+        # Check for excessive punctuation
+        has_punctuation_noise = punct_count > max(3, int(len(text) * 0.4))
+    
+        # Suspicious: mixed scripts in a way that looks wrong
+        suspicious_scripts = []
+        if cjk_count > 0 and latin_count > len(text) // 2:
+            suspicious_scripts.append("mixed_jp_en")
+        if cjk_count == 0 and text_length < 3:
+            suspicious_scripts.append("short_no_cjk")
+    
+        # Low confidence check
+        low_confidence = confidence < 0.75
+    
+        # Quality score: weighted combination of factors
+        base_score = confidence * 0.5
+    
+        # Bonus for clean text (low punctuation ratio)
+        if punct_count > 0:
+            punct_ratio = punct_count / max(1, len(text))
+            if punct_ratio > 0.3:
+                base_score *= 0.7
+            elif punct_ratio > 0.15:
+                base_score *= 0.8
+    
+        # Penalty for suspicious patterns
+        if suspicious_scripts:
+            base_score *= 0.6
+    
+        # Bonus for correct length expectations (manga text is usually not single char)
+        if single_char and not has_punctuation_noise:
+            base_score *= 0.5
+        elif text_length > 5:
+            base_score = min(1.0, base_score * 1.2)
+    
+        quality_score = round(max(0.0, min(1.0, base_score)), 4)
+    
+        return {
+            "is_empty": False,
+            "text_length": text_length,
+            "has_punctuation_noise": has_punctuation_noise,
+            "suspicious_scripts": suspicious_scripts,
+            "low_confidence": low_confidence,
+            "quality_score": quality_score,
+        }
 
 
 def get_detector():
@@ -148,16 +246,7 @@ def detect_image(image_bgr: np.ndarray) -> list[dict[str, Any]]:
     return parse_predict_result(result)
 
 
-def recognize_image(
-    image_bgr: np.ndarray, lang: str | None, **predict_kwargs: Any
-) -> list[dict[str, Any]]:
+def recognize_image(image_bgr: np.ndarray, lang: str | None) -> list[dict[str, Any]]:
     ocr = get_ocr(lang)
-    filtered = {k: v for k, v in predict_kwargs.items() if v is not None}
-    if filtered:
-        try:
-            result = ocr.predict(image_bgr, **filtered)
-            return parse_predict_result(result)
-        except TypeError:
-            pass
     result = ocr.predict(image_bgr)
     return parse_predict_result(result)

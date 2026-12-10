@@ -752,7 +752,7 @@ export function RenderingPage() {
   const [placementStrategy, setPlacementStrategy] = useState('auto')
   const [mergeBubbleRegions, setMergeBubbleRegions] = useState(true)
   const [minSize, setMinSize] = useState(10)
-  const [maxSize, setMaxSize] = useState(42)
+  const [maxSize, setMaxSize] = useState(20)
   const [lineSpacing, setLineSpacing] = useState(1.15)
   const [padding, setPadding] = useState(8)
   const [align, setAlign] = useState('center')

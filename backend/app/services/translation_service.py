@@ -157,6 +157,7 @@ def _openai_batch(
     )
 
 
+
 def _chat_completion_batch(
     texts: list[str],
     src: str,
@@ -170,47 +171,147 @@ def _chat_completion_batch(
     warnings: list[str],
     fallback_to_mock: bool,
 ) -> list[str]:
-    names = ", ".join(f"{g['source']}=>{g['target']}" for g in glossary if g.get("source") and g.get("target"))
-    prompt = (
-        f"Translate comic dialogue from {src} to {tgt}. "
-        "Keep speaker tone, honorifics when useful, and do not merge separate balloons. "
-        "Return one translation per numbered line, same count and order.\n"
+
+    names = ", ".join(
+        f"{g['source']} => {g['target']}"
+        for g in glossary
+        if g.get("source") and g.get("target")
     )
-    if names:
-        prompt += f"Preserve these names: {names}\n"
-    if context:
-        prompt += f"Context: {context}\n"
-    numbered = "\n".join(f"{i+1}. {t}" for i, t in enumerate(texts))
+
+    # Automatic source-language detection
+    if src.lower() in ("auto", "unknown", "und", "detect"):
+        source_instruction = (
+            "Automatically identify the source language from the complete "
+            "dialogue batch. Do not assume a particular language."
+        )
+    else:
+        source_instruction = f"The source language is {src}."
+
+    prompt = f"""
+You are a professional manga and manhwa translator.
+
+YOUR TASK:
+Translate the supplied dialogue into natural, fluent {tgt}.
+
+LANGUAGE:
+{source_instruction}
+Target language: {tgt}.
+
+IMPORTANT TRANSLATION RULES:
+
+1. TRANSLATE MEANING, NOT INDIVIDUAL WORDS
+- Understand the complete sentence before translating.
+- Avoid literal dictionary translations when they produce unnatural meaning.
+- Consider grammar, expressions and the intended meaning.
+- Use natural dialogue that sounds like a real conversation.
+
+2. UNDERSTAND THE CONTEXT
+- Read all supplied dialogue together.
+- Consider how different speech bubbles relate to each other.
+- Use previous dialogue and story information when provided.
+- Consider character relationships and the situation.
+- Understand emotions, sarcasm, jokes and implied meanings.
+- Use visual or scene information only if it is explicitly provided.
+
+3. CHARACTER CONSISTENCY
+- Preserve established character names.
+- Keep character names consistent throughout the dialogue.
+- Preserve established relationships and terminology.
+- Maintain each character's speaking style when known.
+- Never invent a character's name, identity, gender or relationship.
+
+4. AMBIGUOUS WORDS
+- Check the complete sentence before choosing a translation.
+- Do not blindly select the first dictionary meaning.
+- Use the supplied story context to resolve ambiguous expressions.
+- If the meaning is uncertain, choose a conservative natural translation.
+- Never invent missing story information.
+
+5. MANGA DIALOGUE STYLE
+- Preserve the original emotional tone.
+- Keep dialogue concise and natural.
+- Maintain honorifics when they are meaningful.
+- Avoid unnecessary explanations.
+- Make translations suitable for fitting inside speech bubbles.
+
+6. STRICT OUTPUT RULES
+- Return exactly one translation for each numbered input.
+- Preserve the original order and numbering.
+- Never merge separate speech bubbles.
+- Never skip a dialogue.
+- Do not include explanations or translation notes.
+- Do not include the original dialogue in your output.
+- Return only numbered translated lines.
+
+GLOSSARY:
+{names if names else "No established glossary provided."}
+
+STORY AND CHARACTER CONTEXT:
+{context if context else "No previous story context is available. Use only the supplied dialogue and do not assume missing information."}
+"""
+
+    numbered = "\n".join(
+        f"{i + 1}. {text}"
+        for i, text in enumerate(texts)
+    )
+
+    if not texts:
+        return []
+
     try:
         with httpx.Client(timeout=90.0) as client:
             resp = client.post(
                 f"{base_url.rstrip('/')}/chat/completions",
-                headers={"Authorization": f"Bearer {api_key}"},
+                headers={
+                    "Authorization": f"Bearer {api_key}"
+                },
                 json={
                     "model": model,
                     "messages": [
-                        {"role": "system", "content": prompt},
-                        {"role": "user", "content": numbered},
+                        {
+                            "role": "system",
+                            "content": prompt
+                        },
+                        {
+                            "role": "user",
+                            "content": numbered
+                        },
                     ],
                     "temperature": 0.2,
                 },
             )
+
             try:
                 resp.raise_for_status()
             except httpx.HTTPStatusError as exc:
-                detail = _provider_error_detail(exc.response, api_key)
+                detail = _provider_error_detail(
+                    exc.response,
+                    api_key
+                )
                 raise RuntimeError(
                     f"HTTP {exc.response.status_code}: {detail}"
                 ) from exc
+
             content = resp.json()["choices"][0]["message"]["content"]
+
         parsed = _parse_numbered(content, len(texts))
+
         return parsed
+
     except Exception as exc:  # noqa: BLE001
         message = f"{provider} translation failed: {exc}"
+
         if not fallback_to_mock:
             raise TranslationProviderError(message) from exc
-        warnings.append(f"{message}; falling back to mock.")
-        return [mock_translate(t, src, tgt) for t in texts]
+
+        warnings.append(
+            f"{message}; falling back to mock."
+        )
+
+        return [
+            mock_translate(text, src, tgt)
+            for text in texts
+        ]
 
 
 def _provider_error_detail(response: httpx.Response, api_key: str) -> str:

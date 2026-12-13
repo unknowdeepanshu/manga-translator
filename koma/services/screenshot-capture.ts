@@ -1,0 +1,64 @@
+import type { BackgroundResponse } from '~/types/messages';
+
+export interface VisibleRect { x: number; y: number; width: number; height: number }
+
+/**
+ * Screenshot capture via the background worker (chrome.tabs.captureVisibleTab).
+ * Only the cropped region ever leaves the device. Works on whatever is
+ * currently visible in the viewport — including cross-origin-protected
+ * images whose pixels cannot be read via canvas.
+ */
+export async function captureVisibleRegion(rect: VisibleRect): Promise<Blob> {
+  const resp = (await chrome.runtime.sendMessage({
+    type: 'koma:capture-visible',
+    rect,
+  })) as BackgroundResponse;
+  if (!resp.ok) throw new Error(`Screenshot capture failed: ${resp.error}`);
+  if (!('dataUrl' in resp)) throw new Error('Unexpected response from background worker.');
+
+  const shot = await loadImage(resp.dataUrl);
+  // captureVisibleTab returns device pixels; convert CSS-pixel rect via DPR ratio.
+  const scaleX = shot.naturalWidth / window.innerWidth;
+  const scaleY = shot.naturalHeight / window.innerHeight;
+  const canvas = document.createElement('canvas');
+  canvas.width = Math.max(1, Math.round(rect.width * scaleX));
+  canvas.height = Math.max(1, Math.round(rect.height * scaleY));
+  const ctx = canvas.getContext('2d');
+  if (!ctx) throw new Error('Could not process screenshot.');
+  ctx.drawImage(
+    shot,
+    rect.x * scaleX, rect.y * scaleY, canvas.width, canvas.height,
+    0, 0, canvas.width, canvas.height,
+  );
+  return new Promise<Blob>((resolve, reject) =>
+    canvas.toBlob((b) => (b ? resolve(b) : reject(new Error('Screenshot crop failed.'))), 'image/jpeg', 0.92),
+  );
+}
+
+/** Crops the visible part of a page element (extraction fallback). */
+export async function captureVisibleCrop(el: HTMLElement): Promise<Blob> {
+  const rect = el.getBoundingClientRect();
+  const visible = intersectViewport(rect);
+  if (!visible) throw new Error('Image is not visible on screen for screenshot capture. Scroll it into view and retry.');
+  return captureVisibleRegion(visible);
+}
+
+function intersectViewport(r: DOMRect): VisibleRect | null {
+  const x = Math.max(0, r.x);
+  const y = Math.max(0, r.y);
+  const right = Math.min(window.innerWidth, r.right);
+  const bottom = Math.min(window.innerHeight, r.bottom);
+  if (right - x < 8 || bottom - y < 8) return null;
+  return { x, y, width: right - x, height: bottom - y };
+}
+
+function loadImage(src: string): Promise<HTMLImageElement> {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.onload = () => resolve(img);
+    img.onerror = () => reject(new Error('Could not decode screenshot.'));
+    img.src = src;
+  });
+}
+
+export const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));

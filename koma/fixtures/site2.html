@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<title>ReaderSite — main contains the whole reader</title>
+<style>
+  body { font-family: sans-serif; background: #ddd5c8; margin: 0; }
+  header.topbar { position: fixed; top: 0; left: 0; right: 0; height: 56px; background: #242321; color: #f7f5f0; display: flex; align-items: center; padding: 0 16px; z-index: 50; }
+  aside.sidebar { position: fixed; top: 56px; left: 0; bottom: 0; width: 180px; background: #f7f5f0; padding: 12px; z-index: 40; }
+  /* <main> is the entire reader container — Koma must never touch it. */
+  main.reader { margin: 72px 16px 16px 196px; display: flex; flex-direction: column; align-items: center; gap: 14px; }
+  main.reader img { width: 620px; max-width: 90%; height: auto; display: block; background: #fff; }
+</style>
+</head>
+<body>
+<header class="topbar"><strong>ReaderSite</strong><span style="margin-left:auto">Chapter 12</span></header>
+<aside class="sidebar">
+  <p><strong>Chapters</strong></p>
+  <p>Ch 10</p><p>Ch 11</p><p><strong>Ch 12</strong></p><p>Ch 13</p>
+</aside>
+<main class="reader" id="reader">
+  <img src="pages/page1.png" alt="site2 page 1" />
+  <img src="pages/page2.png" alt="site2 page 2" />
+  <img src="pages/strip.png" alt="site2 strip" />
+</main>
+</body>
+</html>

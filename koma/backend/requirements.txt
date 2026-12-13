@@ -1,0 +1,8 @@
+fastapi>=0.115
+uvicorn[standard]>=0.30
+python-multipart>=0.0.9
+Pillow>=10.0
+
+# Optional translation-pipeline dependencies (enable real OCR/translation):
+# pytesseract>=0.3.10        # requires the Tesseract binary (tesseract-ocr)
+# deep-translator>=1.11.4   # machine translation provider used in pipeline.py

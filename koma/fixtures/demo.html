@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<title>Koma demo page</title>
+<style>
+  body { font-family: sans-serif; background: #e8e2d8; margin: 0; }
+  header { display: flex; align-items: center; gap: 12px; padding: 10px 16px; background: #f7f5f0; }
+  main { display: flex; flex-direction: column; align-items: center; gap: 16px; padding: 16px; }
+  main img.page { width: 640px; max-width: 92vw; height: auto; display: block; }
+  .bgpage { width: 640px; max-width: 92vw; height: 960px; background-size: cover; background-position: center; }
+  .ad { width: 468px; height: 60px; background: #cbb59a; display: flex; align-items: center; justify-content: center; }
+</style>
+</head>
+<body>
+<header>
+  <img class="logo" src="pages/logo.png" alt="site logo" width="120" height="40" />
+  <img src="pages/avatar.png" alt="user avatar" width="48" height="48" />
+  <strong>Demo Manga Site</strong>
+</header>
+<main>
+  <div class="ad">advertisement — must be ignored</div>
+  <img class="page" src="pages/page1.png" alt="Chapter 1 page 1" />
+  <!-- lazy-loaded page: src arrives after a delay, like infinite-scroll readers -->
+  <img class="page lazy" data-src="pages/page2.png" alt="Chapter 1 page 2" />
+  <!-- CSS background-image page -->
+  <div class="bgpage" style="background-image: url('pages/page1.png')"></div>
+  <!-- long manhwa strip -->
+  <img class="page" src="pages/strip.png" alt="Manhwa episode strip" />
+</main>
+<script>
+  // Simulate lazy loading: promote data-src shortly after load, keep it offscreen first.
+  setTimeout(() => {
+    document.querySelector('.lazy').src = document.querySelector('.lazy').dataset.src;
+  }, 800);
+</script>
+</body>
+</html>

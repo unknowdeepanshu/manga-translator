@@ -1,0 +1,42 @@
+@import "tailwindcss";
+
+@theme {
+  --color-koma-bg: #f7f5f0;
+  --color-koma-panel: #fffdf9;
+  --color-koma-ink: #242321;
+  --color-koma-muted: #7a756b;
+  --color-koma-sand: #e8e2d8;
+  --color-koma-sand-soft: #f0eae0;
+  --color-koma-accent: #a77c64;
+  --color-koma-accent-dark: #8a6350;
+  --color-koma-border: #ddd5c8;
+  --color-koma-danger: #b42318;
+  --font-koma: ui-sans-system, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+}
+
+.koma-root {
+  font-family: var(--font-koma);
+  color: var(--color-koma-ink);
+  -webkit-font-smoothing: antialiased;
+}
+
+.koma-root * { box-sizing: border-box; }
+
+@keyframes koma-pop {
+  from { opacity: 0; transform: translateY(4px) scale(0.98); }
+  to { opacity: 1; transform: translateY(0) scale(1); }
+}
+.koma-pop { animation: koma-pop 140ms ease-out; }
+
+@keyframes koma-spin { to { transform: rotate(360deg); } }
+.koma-spinner {
+  width: 14px; height: 14px; border-radius: 9999px;
+  border: 2px solid var(--color-koma-sand);
+  border-top-color: var(--color-koma-accent);
+  animation: koma-spin 700ms linear infinite;
+}
+
+/* Thin warm scrollbar for the preview grid */
+.koma-scroll::-webkit-scrollbar { width: 8px; height: 8px; }
+.koma-scroll::-webkit-scrollbar-thumb { background: var(--color-koma-sand); border-radius: 8px; }
+.koma-scroll::-webkit-scrollbar-track { background: transparent; }

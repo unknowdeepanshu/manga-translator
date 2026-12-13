@@ -1,0 +1,29 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "jsx": "react-jsx",
+    "lib": ["ES2022", "DOM", "DOM.Iterable"],
+    "types": ["chrome"],
+    "strict": true,
+    "skipLibCheck": true,
+    "esModuleInterop": true,
+    "forceConsistentCasingInFileNames": true,
+    "isolatedModules": true,
+    "noEmit": true,
+    "paths": { "~/*": ["./*"] }
+  },
+  "include": [
+    "entrypoints",
+    "components",
+    "services",
+    "stores",
+    "hooks",
+    "types",
+    "utils",
+    "styles",
+    "wxt.config.ts",
+    ".wxt/types/**/*.d.ts"
+  ]
+}

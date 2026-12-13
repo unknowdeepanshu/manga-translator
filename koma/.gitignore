@@ -1,0 +1,7 @@
+node_modules/
+.output/
+.wxt/
+.env.local
+backend/data/
+backend/.env
+fixtures/demo-screenshot.png

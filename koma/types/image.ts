@@ -27,15 +27,33 @@ export interface DetectedImage {
   showingOriginal: boolean;
 }
 
+export type TextAlign = 'left' | 'center' | 'right';
+
+/** An editable translated text region returned by the backend overlay API. */
 export interface TextRegion {
   id: string;
+  /** Editable translation. */
   text: string;
+  /** Original OCR result, kept separate so edits never overwrite it. */
+  originalText?: string;
   /** Coordinates in natural-image pixels. */
   x: number;
   y: number;
   width: number;
   height: number;
   fontSize: number;
-  /** CSS font-family chosen in the basic editor; undefined = backend default. */
+  /** CSS font-family chosen in the editor; undefined = backend default. */
   fontFamily?: string;
+  color?: string;
+  textAlign?: TextAlign;
+  lineHeight?: number;
+  /** Manual position adjustment in natural-image pixels. */
+  offsetX?: number;
+  offsetY?: number;
+  /** Set when the user hides this translated region. */
+  hidden?: boolean;
+  /** Backend metadata kept for display and future edits. */
+  regionType?: string;
+  direction?: 'horizontal' | 'vertical';
+  enabled?: boolean;
 }

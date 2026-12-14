@@ -11,6 +11,7 @@ venv/
 # App data
 backend/uploads/
 backend/outputs/
+backend/data/
 backend/*.log
 
 # Node

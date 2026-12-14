@@ -84,35 +84,33 @@ web-accessible resources so the in-page Shadow DOM can load them. To change an
 icon, replace the PNG directly.
 
 Configuration (`.env.local`, see `.env.example`):
-- `VITE_KOMA_API_URL` — backend base URL (default `http://127.0.0.1:8000/api/v1`);
+- `VITE_KOMA_API_URL` — backend base URL (default `http://127.0.0.1:8001/api/v1`);
   can also be changed in the popup.
-- `VITE_SUPABASE_URL`, `VITE_SUPABASE_ANON_KEY` — when set, auth uses Supabase.
-  Otherwise the local backend's dev-auth endpoints are used so the project
-  runs end-to-end locally. Only the anon key is ever used client-side.
+- Authentication is the local backend's email/password auth (same account as
+  the website). No third-party auth service is used in this testing
+  environment.
 
 ## Backend (Python/FastAPI)
 
 ```bash
 cd backend
 pip install -r requirements.txt
-uvicorn app.main:app --reload --port 8000
+uvicorn app.main:app --reload --port 8001
 pytest tests -q
 ```
 
 The API contract is defined in [`backend/API.md`](backend/API.md) (there was
 no pre-existing backend in this workspace). Highlights:
 
-- Auth: Supabase token verification when `SUPABASE_URL`/`SUPABASE_ANON_KEY`
-  are configured; otherwise local dev JWT auth (`KOMA_DEV_SECRET`).
+- Auth: local JWT auth (`KOMA_DEV_SECRET`).
 - Credits: backend-owned rules (`KOMA_COST_PER_IMAGE`, default 10;
   `KOMA_SIGNUP_CREDITS`, default 100). Deducted server-side at job creation,
   refunded for failed/cancelled images. The extension never invents costs.
+  For testing, `POST /credits/topup` adds credits directly (disable with
+  `ALLOW_DEV_CREDIT_TOPUP=false`); there is no payment provider here.
 - Jobs: `POST /jobs` (multipart images + `target_lang` only — source language
   is backend-detected), polling `GET /jobs/{id}`, cancel, retry-failed,
   owner-only result downloads, and `GET /jobs` history.
-- Dodo Payments: checkout/webhook endpoints are integration points and return
-  `503` until `DODO_PAYMENTS_API_KEY` etc. are configured. No payment secrets
-  in the extension.
 - Pipeline (`app/pipeline.py`): Pillow preprocessing → OCR (pytesseract) →
   script-based source-language detection → translation (deep-translator) →
   clean + render. The OCR/translation deps are optional
@@ -147,7 +145,7 @@ fixtures/      demo.html manga-like test page + generated pages,
 
 - `npm run typecheck` and `npm run lint` (ESLint) — clean. `npm run build` — succeeds (MV3 output).
 - `pytest backend/tests` — 6 passed (auth, estimate, job lifecycle,
-  insufficient credits, unauthenticated, Dodo-unconfigured 503).
+  insufficient credits, unauthenticated, dev top-up).
 - Headless Chromium + the demo fixture page: launcher is present whenever the
   popup is ON (logo/avatar/ad filtered from the image list; normal,
   lazy-loaded, background-image and long-strip pages all detected); panel shows
@@ -184,8 +182,8 @@ fixtures/      demo.html manga-like test page + generated pages,
 
 - Real OCR/translation requires installing the optional pipeline deps and
   Tesseract on the backend (see above).
-- Supabase and Dodo are wired as integration points; production use needs
-  real project keys and, for Dodo webhooks, verification of the exact signing
-  scheme against current Dodo documentation.
+- Testing environment only: accounts/credits are local (backend JWT auth,
+  dev top-up endpoint). No third-party auth or payment service is used;
+  production billing/auth would be a separate, deliberate integration.
 - Screenshot fallback captures the visible tab and crops locally; only the
   crop is uploaded.

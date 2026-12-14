@@ -3,169 +3,319 @@ import { imageStore, type CandidateRecord } from '~/stores/image-store';
 import { translationStore } from '~/stores/translation-store';
 import { extractImage } from '~/services/image-extractor';
 import { applyTranslation, renderRegionOverlay } from '~/services/translated-display';
-import { creditService, InsufficientCreditsError } from '~/services/credit-service';
 import { translationApi, ApiError } from '~/services/translation-api';
+import { authService } from '~/services/auth-service';
+import { creditService, InsufficientCreditsError } from '~/services/credit-service';
 import { pageFilename } from '~/utils/image-validation';
-import type { TranslationJob } from '~/types/translation';
-
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+import type { JobImageResult, TranslationJob } from '~/types/translation';
 
 /**
- * Translation lifecycle: validate → extract selected → upload → poll → display.
- * Only selected images are ever extracted or uploaded. Duplicate submissions
- * are prevented by the in-flight guard.
+ * Translation lifecycle (backend jobs):
+ * extract → create job (backend validates auth + credits and deducts) →
+ * poll job status → fetch cleaned result image + editable regions → overlay.
+ *
+ * One backend job covers all selected images; the backend charges per image
+ * at creation and refunds unfinished images. Editing translated text or
+ * styling later never calls the backend — it only rerenders the local overlay.
  */
+
+const CONCURRENT_EXTRACTIONS = 3;
+const POLL_INTERVAL_MS = 2000;
+const POLL_TIMEOUT_MS = 15 * 60 * 1000;
+
+const delay = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+const IMAGE_STAGE_LABELS: Record<JobImageResult['status'], string> = {
+  queued: 'Queued…',
+  preprocessing: 'Preparing…',
+  detecting: 'Detecting text…',
+  ocr: 'Reading text…',
+  translating: 'Translating…',
+  rendering: 'Rendering…',
+  done: 'Done',
+  failed: 'Failed',
+};
+
 export function useTranslation() {
-  const jobIdRef = useRef<string | null>(null);
+  const activeRef = useRef(false);
   const cancelledRef = useRef(false);
+  const activeJobIdRef = useRef<string | null>(null);
 
   const start = useCallback(async (targetLang: string) => {
-    if (jobIdRef.current) return; // prevent duplicate jobs
-    const selected = imageStore.selected()
+    if (activeRef.current) return; // prevent duplicate jobs
+    const selected = imageStore
+      .selected()
       .map((s) => imageStore.get(s.id))
       .filter((c): c is CandidateRecord => Boolean(c));
     if (!selected.length) {
       translationStore.set({ error: 'Select at least one image to translate.' });
       return;
     }
-    cancelledRef.current = false;
-    translationStore.set({ step: 'processing', busy: true, error: undefined, targetLang, jobStatus: 'processing' });
-
-    try {
-      // Credit validation (server-owned numbers; never invented here).
-      if (selected.some((c) => !c.blob)) await creditService.ensureCredits(selected.length);
-    } catch (e) {
+    // Translations are billed per account on the backend: require sign-in
+    // (same account as the website) instead of degrading to unauthenticated.
+    if (!(await authService.getAccessToken())) {
       translationStore.set({
-        busy: false, step: 'settings',
-        error: e instanceof InsufficientCreditsError ? e.message : `Could not validate credits: ${msg(e)}. Sign in from the Koma popup if needed.`,
+        busy: false,
+        step: 'settings',
+        error: 'Sign in with Koma to translate — the same account works on the website.',
       });
       return;
     }
 
-    // Extract selected images (parallel, capped).
-    const extracted: CandidateRecord[] = [];
-    let cursor = 0;
-    const workers = Array.from({ length: Math.min(3, selected.length) }, async () => {
-      while (cursor < selected.length) {
-        const c = selected[cursor++];
-        if (c.blob) { extracted.push(c); continue; }
-        imageStore.patch(c.id, { status: 'extracting', error: undefined, progressLabel: 'Extracting…' });
-        try {
-          const blob = await extractImage(c);
-          imageStore.patch(c.id, { blob, status: 'queued', progress: 0, progressLabel: 'Queued' });
-          extracted.push(c);
-        } catch (e) {
-          imageStore.patch(c.id, { status: 'extract-error', error: msg(e) });
-        }
-      }
+    cancelledRef.current = false;
+    activeRef.current = true;
+    translationStore.set({
+      step: 'processing',
+      busy: true,
+      error: undefined,
+      targetLang,
+      jobStatus: 'processing',
+      jobId: `koma-${Date.now()}`,
     });
-    await Promise.all(workers);
-
-    if (!extracted.length) {
-      translationStore.set({ busy: false, step: 'images', error: 'None of the selected images could be extracted. Use Retry on a preview, then try again.' });
-      return;
-    }
 
     try {
-      const job = await translationApi.createJob(
-        extracted.map((c, i) => ({ blob: c.blob!, filename: pageFilename(i, c.blob!.type) })),
-        targetLang,
-      );
-      jobIdRef.current = job.jobId;
-      extracted.forEach((c, i) => imageStore.patch(c.id, { jobImageId: job.images[i]?.imageId, status: 'processing', progressLabel: 'Queued' }));
-      translationStore.set({ jobId: job.jobId, jobStatus: job.status });
-      await poll(job.jobId, extracted);
+      try {
+        await creditService.ensureCredits(selected.length);
+      } catch (e) {
+        if (e instanceof InsufficientCreditsError) {
+          translationStore.set({ busy: false, step: 'settings', error: e.message });
+          return;
+        }
+        if (e instanceof ApiError && e.status === 401) {
+          translationStore.set({
+            busy: false,
+            step: 'settings',
+            error: 'Your session expired — sign in again to translate.',
+          });
+          return;
+        }
+        // Other estimate failures are non-fatal here: job creation on the
+        // backend re-validates credits authoritatively.
+      }
+
+      const extracted = await extractCandidates(selected);
+      if (!extracted.length) {
+        translationStore.set({
+          busy: false,
+          step: 'images',
+          error: 'None of the selected images could be extracted. Use Retry on a preview, then try again.',
+        });
+        return;
+      }
+
+      const succeeded = await processCandidates(extracted, targetLang);
+      const failed = extracted.length - succeeded;
+      translationStore.set({
+        jobStatus: failed === 0 ? 'completed' : succeeded > 0 ? 'completed_with_errors' : 'failed',
+        error: failed > 0 && succeeded === 0 ? 'No images could be translated.' : undefined,
+      });
     } catch (e) {
-      translationStore.set({ busy: false, step: 'settings', error: e instanceof ApiError ? e.message : msg(e) });
+      translationStore.set({ error: msg(e) });
     } finally {
-      jobIdRef.current = null;
+      activeRef.current = false;
+      activeJobIdRef.current = null;
       translationStore.set({ busy: false });
     }
   }, []);
 
-  const poll = useCallback(async (jobId: string, candidates: CandidateRecord[]) => {
-    let delay = 1200;
-    for (let attempt = 0; attempt < 200; attempt++) {
-      if (cancelledRef.current) return;
-      await sleep(delay);
-      delay = Math.min(3000, Math.floor(delay * 1.2));
-      let job: TranslationJob;
-      try {
-        job = await translationApi.getJob(jobId);
-      } catch (e) {
-        if (attempt > 3) throw e;
-        continue;
-      }
-      translationStore.set({ jobStatus: job.status });
-      for (const img of job.images) {
-        const c = candidates.find((x) => x.jobImageId === img.imageId);
-        if (!c) continue;
-        if (img.status === 'done' && img.resultUrl && !c.translatedUrl) {
-          const blob = await translationApi.fetchResultBlob(img.resultUrl);
-          const url = URL.createObjectURL(blob);
-          imageStore.patch(c.id, { regions: img.regions });
-          const rec = imageStore.get(c.id)!;
-          rec.regions = img.regions;
-          applyTranslation(rec, url);
-          imageStore.patch(c.id, { status: 'done', progress: 100, progressLabel: 'Done' });
-        } else if (img.status === 'failed' && c.status !== 'failed') {
-          imageStore.patch(c.id, { status: 'failed', error: img.error ?? 'Translation failed.', progressLabel: 'Failed' });
-        } else if (c.status !== 'done') {
-          imageStore.patch(c.id, { status: 'processing', progress: img.progress, progressLabel: labelFor(img.status) });
-        }
-      }
-      if (['completed', 'completed_with_errors', 'failed', 'cancelled'].includes(job.status)) {
-        if (job.status === 'failed') translationStore.set({ error: job.error ?? 'The backend failed this job.' });
+  /** Process only specific candidates (used by Retry and Mark to Translate). */
+  const retryCandidates = useCallback(async (ids: string[]) => {
+    if (activeRef.current) return;
+    const targets = ids
+      .map((id) => imageStore.get(id))
+      .filter((c): c is CandidateRecord => Boolean(c));
+    if (!targets.length) return;
+    if (!(await authService.getAccessToken())) {
+      translationStore.set({ error: 'Sign in with Koma to translate.' });
+      return;
+    }
+
+    cancelledRef.current = false;
+    activeRef.current = true;
+    const targetLang = translationStore.state.targetLang;
+    translationStore.set({ step: 'processing', busy: true, error: undefined, jobStatus: 'processing' });
+    targets.forEach((c) => imageStore.patch(c.id, {
+      status: 'idle',
+      error: undefined,
+      progress: undefined,
+      progressLabel: undefined,
+    }));
+
+    try {
+      const extracted = await extractCandidates(targets);
+      if (!extracted.length) {
+        translationStore.set({ busy: false, error: 'The selected image could not be extracted.' });
         return;
       }
+      const succeeded = await processCandidates(extracted, targetLang);
+      const failed = extracted.length - succeeded;
+      translationStore.set({
+        jobStatus: failed === 0 ? 'completed' : succeeded > 0 ? 'completed_with_errors' : 'failed',
+        error: failed === extracted.length ? 'Translation failed.' : undefined,
+      });
+    } catch (e) {
+      translationStore.set({ error: msg(e) });
+    } finally {
+      activeRef.current = false;
+      activeJobIdRef.current = null;
+      translationStore.set({ busy: false });
     }
-    translationStore.set({ error: 'Still waiting on the backend — check progress in Translation history (popup).' });
   }, []);
+
+  const extractCandidates = useCallback(async (candidates: CandidateRecord[]): Promise<CandidateRecord[]> => {
+    const extracted: CandidateRecord[] = [];
+    let cursor = 0;
+    const workers = Array.from(
+      { length: Math.min(CONCURRENT_EXTRACTIONS, candidates.length) },
+      async () => {
+        while (cursor < candidates.length) {
+          if (cancelledRef.current) return;
+          const c = candidates[cursor++];
+          if (c.blob) { extracted.push(c); continue; }
+          imageStore.patch(c.id, { status: 'extracting', error: undefined, progressLabel: 'Extracting…' });
+          try {
+            const blob = await extractImage(c);
+            imageStore.patch(c.id, { blob, status: 'queued', progress: 0, progressLabel: 'Queued' });
+            extracted.push(c);
+          } catch (e) {
+            imageStore.patch(c.id, { status: 'extract-error', error: msg(e) });
+          }
+        }
+      },
+    );
+    await Promise.all(workers);
+    return extracted;
+  }, []);
+
+  /**
+   * Submit all extracted images as ONE backend job and poll it to
+   * completion, mirroring per-image progress/results back into the store.
+   * Returns the number of images that completed successfully.
+   */
+  const processCandidates = useCallback(
+    async (candidates: CandidateRecord[], targetLang: string): Promise<number> => {
+      const files = candidates.map((c) => ({
+        blob: c.blob as Blob,
+        filename: pageFilename(c.order, (c.blob as Blob).type),
+      }));
+      candidates.forEach((c) => imageStore.patch(c.id, {
+        status: 'processing',
+        progress: 8,
+        progressLabel: 'Uploading…',
+      }));
+
+      // Only mark images as queued/processing once the backend confirms the
+      // job exists. If creation or polling fails, fail every candidate
+      // explicitly — never leave them stuck in the uploading state.
+      let job: TranslationJob;
+      try {
+        const created = await translationApi.createJob(files, targetLang);
+        activeJobIdRef.current = created.jobId;
+        translationStore.set({ jobId: created.jobId });
+
+        job = created;
+        const deadline = Date.now() + POLL_TIMEOUT_MS;
+        while (job.status === 'queued' || job.status === 'processing') {
+          if (cancelledRef.current) return 0;
+          if (Date.now() > deadline) {
+            throw new Error('Translation is taking too long. The job keeps running on the server; check History in the popup.');
+          }
+          await delay(POLL_INTERVAL_MS);
+          job = await translationApi.getJob(created.jobId);
+          job.images.forEach((im, i) => {
+            const c = candidates[i];
+            if (!c || im.imageId !== job.images[i]?.imageId) return;
+            imageStore.patch(c.id, {
+              status: 'processing',
+              progress: Math.max(8, Math.min(92, im.progress || 10)),
+              progressLabel: IMAGE_STAGE_LABELS[im.status] ?? 'Processing…',
+            });
+          });
+        }
+      } catch (e) {
+        if (!cancelledRef.current) {
+          candidates.forEach((c) => imageStore.patch(c.id, {
+            status: 'failed',
+            error: msg(e),
+            progress: 100,
+            progressLabel: 'Failed',
+          }));
+        }
+        throw e;
+      }
+      if (cancelledRef.current) return 0;
+
+      let succeeded = 0;
+      for (let i = 0; i < candidates.length; i++) {
+        const c = candidates[i];
+        const im = job.images[i];
+        if (!c || !im) continue;
+        if (im.status !== 'done') {
+          imageStore.patch(c.id, {
+            status: 'failed',
+            error: im.error ?? 'Translation failed.',
+            progress: 100,
+            progressLabel: 'Failed',
+          });
+          continue;
+        }
+        try {
+          const regions = im.regions ?? [];
+          let translatedUrl: string | undefined;
+          if (im.resultUrl) {
+            const cleaned = await translationApi.fetchResultBlob(im.resultUrl);
+            if (cancelledRef.current) return succeeded;
+            translatedUrl = URL.createObjectURL(cleaned);
+          }
+          const rec = imageStore.get(c.id);
+          if (!rec) continue;
+          const previous = rec.translatedUrl;
+          rec.regions = regions;
+          imageStore.patch(c.id, {
+            regions,
+            status: 'done',
+            progress: 100,
+            progressLabel: regions.length ? 'Done' : 'No text found',
+          });
+          if (previous?.startsWith('blob:')) URL.revokeObjectURL(previous);
+          if (translatedUrl) {
+            applyTranslation(rec, translatedUrl);
+          } else {
+            imageStore.patch(c.id, { showingOriginal: true });
+          }
+          succeeded += 1;
+        } catch (e) {
+          imageStore.patch(c.id, {
+            status: 'failed',
+            error: msg(e),
+            progress: 100,
+            progressLabel: 'Failed',
+          });
+        }
+      }
+      return succeeded;
+    },
+    [],
+  );
 
   const cancel = useCallback(async () => {
     cancelledRef.current = true;
-    const jobId = jobIdRef.current ?? translationStore.state.jobId;
-    if (jobId) { try { await translationApi.cancelJob(jobId); } catch { /* job may already be finished */ } }
+    const jobId = activeJobIdRef.current;
+    if (jobId) {
+      // Backend refunds unfinished images; local state stops polling via the flag.
+      await translationApi.cancelJob(jobId).catch(() => undefined);
+    }
     imageStore.list().forEach((c) => {
-      if (c.status === 'processing' || c.status === 'queued') {
-        imageStore.patch(c.id, { status: c.translatedUrl ? 'done' : 'idle', progress: undefined, progressLabel: undefined });
+      if (c.status === 'processing' || c.status === 'queued' || c.status === 'extracting') {
+        imageStore.patch(c.id, {
+          status: c.translatedUrl ? 'done' : 'idle',
+          progress: undefined,
+          progressLabel: undefined,
+        });
       }
     });
     translationStore.set({ busy: false, step: 'images', jobStatus: 'cancelled' });
   }, []);
-
-  /** Retry only failed candidates (re-extracts if needed, uploads just those). */
-  const retryCandidates = useCallback(async (ids: string[]) => {
-    const targets = ids.map((id) => imageStore.get(id)).filter((c): c is CandidateRecord => Boolean(c));
-    targets.forEach((c) => imageStore.patch(c.id, { blob: undefined, translatedUrl: undefined, status: 'idle', error: undefined, progress: undefined, progressLabel: undefined }));
-    // Reuse the normal path but only for these images: temporarily mark others unselected is
-    // destructive, so instead run a focused extraction + job here.
-    const extracted: CandidateRecord[] = [];
-    for (const c of targets) {
-      imageStore.patch(c.id, { status: 'extracting', progressLabel: 'Extracting…' });
-      try {
-        const blob = await extractImage(c);
-        imageStore.patch(c.id, { blob });
-        extracted.push(c);
-      } catch (e) {
-        imageStore.patch(c.id, { status: 'extract-error', error: msg(e) });
-      }
-    }
-    if (!extracted.length) return;
-    try {
-      const job = await translationApi.createJob(
-        extracted.map((c, i) => ({ blob: c.blob!, filename: pageFilename(i, c.blob!.type) })),
-        translationStore.state.targetLang,
-      );
-      extracted.forEach((c, i) => imageStore.patch(c.id, { jobImageId: job.images[i]?.imageId, status: 'processing' }));
-      jobIdRef.current = job.jobId;
-      await poll(job.jobId, extracted);
-    } catch (e) {
-      translationStore.set({ error: msg(e) });
-    } finally {
-      jobIdRef.current = null;
-    }
-  }, [poll]);
 
   const refreshOverlays = useCallback(() => {
     imageStore.list().forEach((s) => {
@@ -175,10 +325,6 @@ export function useTranslation() {
   }, []);
 
   return { start, cancel, retryCandidates, refreshOverlays };
-}
-
-function labelFor(status: string): string {
-  return { queued: 'Queued', preprocessing: 'Preparing image…', detecting: 'Finding text…', ocr: 'Reading text…', translating: 'Translating…', rendering: 'Rendering…' }[status] ?? 'Processing…';
 }
 
 const msg = (e: unknown) => (e instanceof Error ? e.message : String(e));

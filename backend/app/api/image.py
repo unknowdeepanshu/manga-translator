@@ -4,10 +4,14 @@ from typing import Any
 
 from fastapi import APIRouter, File, Form, HTTPException, UploadFile
 
-from app.config import ALLOWED_CONTENT_TYPES, ALLOWED_EXTENSIONS, MAX_UPLOAD_BYTES
+from app.services.image_intake import (
+    persist_image,
+    read_upload_limited,
+    validate_image_bytes,
+)
 from app.services.image_preprocessing import preprocess
-from app.storage.local_storage import new_id, store, timed
-from app.utils.image_utils import decode_upload, read_image_bgr, write_image
+from app.storage.local_storage import store, timed
+from app.utils.image_utils import read_image_bgr, write_image
 
 router = APIRouter()
 
@@ -18,42 +22,16 @@ async def upload_image(
     source_lang: str = Form("ja"),
     target_lang: str = Form("en"),
 ):
-    filename = file.filename or "upload.png"
-    ext = ("." + filename.rsplit(".", 1)[-1].lower()) if "." in filename else ""
-    content_type = (file.content_type or "").lower()
-    if ext not in ALLOWED_EXTENSIONS and content_type not in ALLOWED_CONTENT_TYPES:
-        raise HTTPException(400, "Unsupported file type. Use JPG, JPEG, PNG or WebP.")
-    data = await file.read()
-    if len(data) > MAX_UPLOAD_BYTES:
-        raise HTTPException(413, f"File exceeds {MAX_UPLOAD_BYTES // (1024 * 1024)} MB limit.")
-    if not data:
-        raise HTTPException(400, "Empty file.")
-
-    try:
-        image = decode_upload(data)
-    except Exception as exc:  # noqa: BLE001
-        raise HTTPException(400, f"Could not decode image: {exc}") from exc
-
-    image_id = new_id("img")
-    suffix = ALLOWED_CONTENT_TYPES.get(content_type) or (ext if ext != ".jpeg" else ".jpg")
-    original_name = f"original{suffix}"
-    original_path = store.image_dir(image_id) / original_name
-    original_path.write_bytes(data)
-    h, w = image.shape[:2]
-    meta = store.save_meta(
-        image_id,
-        {
-            "image_id": image_id,
-            "filename": filename,
-            "content_type": content_type or "application/octet-stream",
-            "size_bytes": len(data),
-            "width": w,
-            "height": h,
-            "source_lang": source_lang,
-            "target_lang": target_lang,
-            "original_path": str(original_path),
-            "original_url": store.upload_url(image_id, original_name),
-        },
+    data = await read_upload_limited(file)
+    image, suffix = validate_image_bytes(data, file.filename, file.content_type)
+    meta = persist_image(
+        image,
+        data,
+        filename=file.filename or "upload.png",
+        content_type=file.content_type,
+        suffix=suffix,
+        source_lang=source_lang,
+        target_lang=target_lang,
     )
     store.bump_stat("uploads")
     return meta

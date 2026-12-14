@@ -9,14 +9,25 @@ interface CandidateRecord extends DetectedImage {
   regions?: TextRegion[];
   blob?: Blob;
   jobImageId?: string;
+  /** Backend image_id returned by the primary OCR API. */
+  backendImageId?: string;
   order: number;
 }
 
 export interface CandidateSnapshot extends DetectedImage {
   regions?: TextRegion[];
+  naturalWidth?: number;
+  naturalHeight?: number;
 }
 
-type Patch = Partial<Omit<DetectedImage, 'id'>> & { regions?: TextRegion[]; blob?: Blob; jobImageId?: string };
+type Patch = Partial<Omit<DetectedImage, 'id'>> & {
+  regions?: TextRegion[];
+  blob?: Blob;
+  jobImageId?: string;
+  backendImageId?: string;
+  naturalWidth?: number;
+  naturalHeight?: number;
+};
 
 /**
  * Single source of truth for detected/selected images.
@@ -102,7 +113,7 @@ class ImageStore extends MiniStore {
   list(): CandidateSnapshot[] {
     return [...this.records.values()]
       .sort((a, b) => a.order - b.order)
-      .map(({ element: _el, blob: _b, jobImageId: _j, naturalWidth: _n, naturalHeight: _nh, ...snap }) => snap);
+      .map(({ element: _el, blob: _b, jobImageId: _j, backendImageId: _bi, ...snap }) => snap);
   }
 
   selected(): CandidateSnapshot[] {

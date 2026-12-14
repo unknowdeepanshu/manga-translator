@@ -28,12 +28,14 @@ def run_detection(options: DetectionOptions):
     t0 = timed()
     warnings: list[str] = []
     try:
-        regions, tiled = detect_text_regions(
+        regions, tiled, segmentation = detect_text_regions(
             image, use_tiling=options.use_tiling, min_confidence=options.min_confidence
         )
     except Exception as exc:  # noqa: BLE001
         store.bump_stat("ocr_failed")
         raise HTTPException(500, f"Text detection failed: {exc}") from exc
+    if segmentation:
+        warnings.extend(segmentation.get("warnings") or [])
     elapsed = round((timed() - t0) * 1000, 1)
     vis = debug_overlay(image, regions)
     write_image(store.output_dir(options.image_id) / "detection_vis.png", vis)
@@ -43,6 +45,7 @@ def run_detection(options: DetectionOptions):
         "count": len(regions),
         "elapsed_ms": elapsed,
         "tiled": tiled,
+        "segmentation": segmentation,
         "visualization_url": store.artifact_url(options.image_id, "detection_vis.png"),
         "warnings": warnings,
         "language": options.language,

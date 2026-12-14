@@ -1,13 +1,9 @@
 """Koma backend API (Python/FastAPI). Contract: backend/API.md.
 
-Auth modes:
-- Supabase: when SUPABASE_URL + SUPABASE_ANON_KEY are set, Bearer tokens are
-  verified against Supabase Auth (`/auth/v1/user`); users/credits are mirrored
-  in the local store keyed by Supabase user id.
-- Dev auth (default, local only): email/password endpoints issuing HS256 JWTs
-  signed with KOMA_DEV_SECRET. Never use the default secret in production.
-Dodo Payments endpoints are integration points: they return 503 until
-DODO_PAYMENTS_API_KEY / DODO_WEBHOOK_SECRET are configured.
+Auth: email/password endpoints issuing HS256 JWTs signed with
+KOMA_DEV_SECRET (local testing; never use the default secret in production).
+Credits can be topped up locally via POST /credits/topup — no payment
+provider in this testing environment.
 """
 import base64
 import hashlib
@@ -16,7 +12,6 @@ import json
 import os
 import threading
 import time
-import urllib.request
 from pathlib import Path
 
 from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Request, UploadFile
@@ -94,38 +89,10 @@ def check_password(password: str, stored: str) -> bool:
 
 # --- auth -------------------------------------------------------------------
 
-def supabase_configured() -> bool:
-    return bool(os.environ.get("SUPABASE_URL") and os.environ.get("SUPABASE_ANON_KEY"))
-
-
-def verify_supabase_token(token: str) -> dict:
-    """Verify a Supabase access token and mirror the user locally."""
-    url = os.environ["SUPABASE_URL"].rstrip("/") + "/auth/v1/user"
-    req = urllib.request.Request(url, headers={
-        "apikey": os.environ["SUPABASE_ANON_KEY"],
-        "Authorization": f"Bearer {token}",
-    })
-    try:
-        with urllib.request.urlopen(req, timeout=10) as resp:  # noqa: S310 - fixed Supabase host from env
-            data = json.loads(resp.read())
-    except Exception as e:
-        raise HTTPException(401, f"Invalid Supabase token: {e}") from e
-    user_id, email = data.get("id"), (data.get("email") or "").lower()
-    if not user_id:
-        raise HTTPException(401, "Invalid Supabase token")
-    existing = store.get_user_by_id(user_id)
-    if not existing:
-        store.create_user(email, "", SIGNUP_CREDITS, user_id=user_id)
-    return {"sub": user_id, "email": email}
-
-
 async def current_user(authorization: str | None = Header(default=None)) -> dict:
     if not authorization or not authorization.startswith("Bearer "):
         raise HTTPException(401, "Sign in required")
-    token = authorization[7:]
-    if supabase_configured():
-        return verify_supabase_token(token)
-    claims = verify_dev_token(token)
+    claims = verify_dev_token(authorization[7:])
     user = store.get_user_by_id(claims["sub"])
     if not user:
         raise HTTPException(401, "User not found — sign in again")
@@ -139,14 +106,11 @@ class Credentials(BaseModel):
 
 @app.get("/health")
 def health():
-    return {"status": "ok", "supabase": supabase_configured(),
-            "dodo_configured": bool(os.environ.get("DODO_PAYMENTS_API_KEY"))}
+    return {"status": "ok"}
 
 
 @app.post("/api/v1/auth/register")
 def register(body: Credentials):
-    if supabase_configured():
-        raise HTTPException(400, "This server uses Supabase Auth — register via the Supabase client.")
     email = body.email.strip().lower()
     if store.get_user_by_email(email):
         raise HTTPException(409, "An account with this email already exists")
@@ -157,8 +121,6 @@ def register(body: Credentials):
 
 @app.post("/api/v1/auth/login")
 def login(body: Credentials):
-    if supabase_configured():
-        raise HTTPException(400, "This server uses Supabase Auth — sign in via the Supabase client.")
     email = body.email.strip().lower()
     user = store.get_user_by_email(email)
     if not user or not check_password(body.password, user["password_hash"]):
@@ -178,6 +140,23 @@ def estimate(image_count: int, user: dict = Depends(current_user)):
         raise HTTPException(422, "image_count must be >= 1")
     return {"balance": user["credits"], "image_count": image_count,
             "estimated_cost": image_count * COST_PER_IMAGE, "cost_per_image": COST_PER_IMAGE}
+
+
+class TopUpBody(BaseModel):
+    amount: int
+
+
+@app.post("/api/v1/credits/topup")
+def dev_topup(body: TopUpBody, user: dict = Depends(current_user)):
+    """Local-testing top-up (no payment provider). Disable with
+    ALLOW_DEV_CREDIT_TOPUP=false."""
+    if os.environ.get("ALLOW_DEV_CREDIT_TOPUP", "true").strip().lower() in ("0", "false", "no"):
+        raise HTTPException(503, "Dev credit top-up is disabled on this server.")
+    if body.amount < 1 or body.amount > 10_000:
+        raise HTTPException(422, "amount must be between 1 and 10000")
+    balance = store.adjust_credits(user["id"], body.amount)
+    return {"success": True, "balance": balance, "credits": balance,
+            "message": f"Added {body.amount} credits. New balance: {balance}."}
 
 
 # --- translation jobs ---------------------------------------------------------
@@ -342,61 +321,3 @@ def _run_job(job_id: str) -> None:
         _refund_unfinished(job_id)
 
 
-# --- Dodo Payments (integration point) ----------------------------------------
-
-class CheckoutBody(BaseModel):
-    pack_id: str
-
-
-@app.post("/api/v1/payments/dodo/checkout")
-def dodo_checkout(body: CheckoutBody, user: dict = Depends(current_user)):
-    api_key = os.environ.get("DODO_PAYMENTS_API_KEY")
-    if not api_key:
-        raise HTTPException(503, "Dodo Payments is not configured on the server "
-                                 "(set DODO_PAYMENTS_API_KEY and DODO_PACK_PRODUCTS).")
-    packs = json.loads(os.environ.get("DODO_PACK_PRODUCTS", "{}"))
-    product_id = packs.get(body.pack_id)
-    if not product_id:
-        raise HTTPException(422, f"Unknown credit pack: {body.pack_id}")
-    payload = json.dumps({
-        "billing_address": {"country": "US"},
-        "customer": {"email": user["email"]},
-        "product_cart": [{"product_id": product_id, "quantity": 1}],
-        "metadata": {"user_id": user["id"], "pack_id": body.pack_id},
-    }).encode()
-    req = urllib.request.Request(
-        "https://live.dodopayments.com/checkouts", data=payload,
-        headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
-        method="POST",
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=15) as resp:  # noqa: S310 - Dodo API host
-            data = json.loads(resp.read())
-    except Exception as e:
-        raise HTTPException(502, f"Dodo checkout failed: {e}") from e
-    url = data.get("checkout_url") or data.get("payment_link")
-    if not url:
-        raise HTTPException(502, "Dodo did not return a checkout URL")
-    return {"checkout_url": url}
-
-
-@app.post("/api/v1/payments/dodo/webhook")
-async def dodo_webhook(request: Request, x_dodo_signature: str | None = Header(default=None)):
-    request_body = await request.body()
-    """Verify before trusting: configure DODO_WEBHOOK_SECRET and confirm the
-    exact signing scheme against current Dodo documentation before production."""
-    secret = os.environ.get("DODO_WEBHOOK_SECRET")
-    if not secret:
-        raise HTTPException(503, "Dodo webhook is not configured (set DODO_WEBHOOK_SECRET).")
-    expected = hmac.new(secret.encode(), request_body, hashlib.sha256).hexdigest()
-    if not x_dodo_signature or not hmac.compare_digest(expected, x_dodo_signature):
-        raise HTTPException(401, "Invalid webhook signature")
-    event = json.loads(request_body)
-    if event.get("type") in ("payment.succeeded", "checkout.order_paid"):
-        data = event.get("data", {})
-        user_id = (data.get("metadata") or {}).get("user_id")
-        pack = (data.get("metadata") or {}).get("pack_id", "")
-        credits = {"credits-100": 100, "credits-500": 500}.get(pack)
-        if user_id and credits and store.get_user_by_id(user_id):
-            store.adjust_credits(user_id, credits)
-    return {"received": True}

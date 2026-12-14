@@ -74,7 +74,8 @@ def test_unauthenticated_rejected(client):
     assert r.status_code == 401
 
 
-def test_dodo_not_configured_returns_503(auth_client, monkeypatch):
-    monkeypatch.delenv("DODO_PAYMENTS_API_KEY", raising=False)
-    r = auth_client.post("/api/v1/payments/dodo/checkout", json={"pack_id": "credits-100"})
-    assert r.status_code == 503
+def test_dev_topup_adds_credits(auth_client):
+    r = auth_client.post("/api/v1/credits/topup", json={"amount": 50})
+    assert r.status_code == 200, r.text
+    assert r.json()["balance"] == 150
+    assert auth_client.get("/api/v1/me").json()["credits"] == 150

@@ -5,8 +5,9 @@ import { TARGET_LANGUAGES } from '~/types/translation';
 import { ImagePreview } from './ImagePreview';
 import { TranslationSettings } from './TranslationSettings';
 import { TranslationProgress } from './TranslationProgress';
-import { TextEditor } from './TextEditor';
+import { TextEditor, type RegionEdit } from './TextEditor';
 import { CreditDisplay } from './CreditDisplay';
+import { OverlayViewer } from './OverlayViewer';
 import { KButton, KomaLogo } from './ui';
 
 interface Props {
@@ -20,6 +21,8 @@ interface Props {
   error?: string;
   creditRefreshKey: number;
   editingCandidateId?: string;
+  editingRegionId?: string;
+  viewingCandidateId?: string;
   onClose: () => void;
   /** Drag delta in px; KomaRoot moves launcher + panel together. */
   onDrag: (dx: number, dy: number) => void;
@@ -36,7 +39,12 @@ interface Props {
   onDownload: (id: string) => void;
   onToggleDisplay: (id: string, original: boolean) => void;
   onEditRegions: (id: string) => void;
-  onSaveRegion: (candidateId: string, regionId: string, text: string, fontSize: number, fontFamily: string) => void;
+  onOpenEditor: (id: string, regionId?: string) => void;
+  onMarkRegion: (id: string) => void;
+  onView: (id: string) => void;
+  onCloseView: () => void;
+  onChangeRegion: (candidateId: string, regionId: string, patch: RegionEdit) => void;
+  onSaveRegion: (candidateId: string, regionId: string, patch: RegionEdit) => void;
   onOpenSettings: () => void;
   onBackToImages: () => void;
   onConfirmTranslate: (lang: string) => void;
@@ -54,6 +62,7 @@ export function ImageSelectionPanel(p: Props) {
   if (!p.open) return null;
 
   const editing = p.candidates.find((c) => c.id === p.editingCandidateId);
+  const viewing = p.candidates.find((c) => c.id === p.viewingCandidateId);
   const finished = p.step === 'processing' && p.candidates.length > 0 &&
     p.candidates.every((c) => !['processing', 'extracting', 'queued'].includes(c.status));
   const actionsDisabled = p.step !== 'images';
@@ -81,6 +90,7 @@ export function ImageSelectionPanel(p: Props) {
   };
 
   return (
+    <>
     <section
       role="dialog" aria-label="Koma — Manga translator"
       data-koma-ui="panel"
@@ -169,6 +179,8 @@ export function ImageSelectionPanel(p: Props) {
                     onDownload={p.onDownload}
                     onToggleDisplay={p.onToggleDisplay}
                     onEditRegions={p.onEditRegions}
+                    onMarkRegion={p.onMarkRegion}
+                    onView={p.onView}
                   />
                 ))}
               </div>
@@ -179,7 +191,9 @@ export function ImageSelectionPanel(p: Props) {
             <div className="max-h-[38%] shrink-0 overflow-y-auto px-3 pb-2">
               <TextEditor
                 regions={editing.regions}
-                onSave={(regionId, text, fontSize, fontFamily) => p.onSaveRegion(editing.id, regionId, text, fontSize, fontFamily)}
+                initialRegionId={p.editingRegionId}
+                onChange={(regionId, patch) => p.onChangeRegion(editing.id, regionId, patch)}
+                onSave={(regionId, patch) => p.onSaveRegion(editing.id, regionId, patch)}
                 onClose={() => p.onEditRegions(editing.id)}
               />
             </div>
@@ -209,5 +223,17 @@ export function ImageSelectionPanel(p: Props) {
         </>
       )}
     </section>
+
+    {viewing ? (
+      <OverlayViewer
+        candidate={viewing}
+        onClose={p.onCloseView}
+        onEditRegion={(regionId) => {
+          p.onCloseView();
+          p.onOpenEditor(viewing.id, regionId);
+        }}
+      />
+    ) : null}
+    </>
   );
 }

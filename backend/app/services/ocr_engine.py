@@ -12,6 +12,7 @@ from app.utils.language_utils import paddle_lang_code
 logger = logging.getLogger(__name__)
 
 _lock = threading.Lock()
+_predict_lock = threading.Lock()
 _ocr_cache: dict[str, Any] = {}
 _det_cache: dict[str, Any] = {}
 _load_error: str | None = None
@@ -235,18 +236,23 @@ def parse_predict_result(result: Any) -> list[dict[str, Any]]:
 
 
 def detect_image(image_bgr: np.ndarray) -> list[dict[str, Any]]:
-    det = get_detector()
-    if hasattr(det, "predict"):
-        result = det.predict(image_bgr)
-        parsed = parse_predict_result(result)
-        if parsed:
-            return parsed
-    ocr = get_ocr("ch")
-    result = ocr.predict(image_bgr)
-    return parse_predict_result(result)
+    # PaddleOCR engines are not documented as thread-safe.  Serialize inference
+    # so concurrent requests cannot corrupt shared model state; the FastAPI
+    # layer still bounds queueing and keeps the event loop free.
+    with _predict_lock:
+        det = get_detector()
+        if hasattr(det, "predict"):
+            result = det.predict(image_bgr)
+            parsed = parse_predict_result(result)
+            if parsed:
+                return parsed
+        ocr = get_ocr("ch")
+        result = ocr.predict(image_bgr)
+        return parse_predict_result(result)
 
 
 def recognize_image(image_bgr: np.ndarray, lang: str | None) -> list[dict[str, Any]]:
-    ocr = get_ocr(lang)
-    result = ocr.predict(image_bgr)
-    return parse_predict_result(result)
+    with _predict_lock:
+        ocr = get_ocr(lang)
+        result = ocr.predict(image_bgr)
+        return parse_predict_result(result)

@@ -1,5 +1,6 @@
+import { backendFetchBinary, backendFetchJson, backendErrorDetail, type BackendFileInput } from './backend-fetch';
 import { getApiBase } from './api-config';
-import { authService, errorText } from './auth-service';
+import { authService } from './auth-service';
 import type {
   CreditEstimate, JobImageResult, TranslationHistoryItem, TranslationJob,
 } from '~/types/translation';
@@ -12,18 +13,50 @@ export class ApiError extends Error {
   constructor(public status: number, message: string) { super(message); }
 }
 
-async function request<T>(path: string, init?: RequestInit): Promise<T> {
-  const token = await authService.getAccessToken();
-  const headers = new Headers(init?.headers);
-  if (token) headers.set('Authorization', `Bearer ${token}`);
-  if (init?.body && typeof init.body === 'string') headers.set('Content-Type', 'application/json');
-  const res = await fetch(`${await getApiBase()}${path}`, { ...init, headers });
-  if (!res.ok) throw new ApiError(res.status, await errorText(res));
-  return (await res.json()) as T;
+interface RequestInitLite {
+  method?: string;
+  headers?: Record<string, string>;
+  jsonBody?: unknown;
+  formFields?: Record<string, string>;
+  files?: BackendFileInput[];
+}
+
+async function request<T>(path: string, init: RequestInitLite = {}): Promise<T> {
+  const call = async () => {
+    const token = await authService.getAccessToken();
+    const headers: Record<string, string> = { ...(init.headers ?? {}) };
+    if (token) headers.Authorization = `Bearer ${token}`;
+    try {
+      return await backendFetchJson(path, {
+        method: init.method,
+        headers,
+        jsonBody: init.jsonBody,
+        formFields: init.formFields,
+        files: init.files,
+        timeoutMs: 300_000,
+      });
+    } catch (e) {
+      const timedOut = e instanceof DOMException && e.name === 'TimeoutError';
+      throw new ApiError(
+        0,
+        timedOut
+          ? 'The Koma backend took too long to respond. Please retry.'
+          : 'Could not reach the Koma backend. Check the API URL in the Koma popup and that the server is running.'
+      );
+    }
+  };
+  let { status, data } = await call();
+  // Access tokens are short-lived: on 401, rotate the refresh token once
+  // and retry the request.
+  if (status === 401 && (await authService.refreshSession())) {
+    ({ status, data } = await call());
+  }
+  if (status < 200 || status >= 300) throw new ApiError(status, backendErrorDetail(data, status));
+  return data as T;
 }
 
 interface RawRegion {
-  id: string; text: string; x: number; y: number; width: number; height: number;
+  id: string; text: string; original_text?: string; x: number; y: number; width: number; height: number;
   font_size?: number; fontSize?: number; font_family?: string; fontFamily?: string;
 }
 interface RawJobImage {
@@ -54,7 +87,8 @@ function mapJob(raw: RawJob): TranslationJob {
       error: im.error,
       resultUrl: im.result_url,
       regions: im.regions?.map((r) => ({
-        id: r.id, text: r.text, x: r.x, y: r.y, width: r.width, height: r.height,
+        id: r.id, text: r.text, originalText: r.original_text ?? r.text,
+        x: r.x, y: r.y, width: r.width, height: r.height,
         fontSize: r.font_size ?? r.fontSize ?? 14,
         fontFamily: r.font_family ?? r.fontFamily ?? undefined,
       })),
@@ -83,10 +117,14 @@ export const translationApi = {
   },
 
   async createJob(files: { blob: Blob; filename: string }[], targetLang: string): Promise<TranslationJob> {
-    const form = new FormData();
-    files.forEach((f) => form.append('images', f.blob, f.filename));
-    form.append('target_lang', targetLang);
-    return mapJob(await request<RawJob>('/jobs', { method: 'POST', body: form }));
+    // One key per submission: a double-click/retry of this same call returns
+    // the existing job instead of charging twice (backend-enforced).
+    return mapJob(await request<RawJob>('/jobs', {
+      method: 'POST',
+      files: files.map((f) => ({ field: 'images', blob: f.blob, filename: f.filename })),
+      formFields: { target_lang: targetLang },
+      headers: { 'Idempotency-Key': crypto.randomUUID() },
+    }));
   },
 
   async getJob(jobId: string): Promise<TranslationJob> {
@@ -114,20 +152,32 @@ export const translationApi = {
 
   /** Result paths from the backend are relative to the API base. */
   async fetchResultBlob(resultUrl: string): Promise<Blob> {
-    const token = await authService.getAccessToken();
-    const absolute = resultUrl.startsWith('http') ? resultUrl : `${await getApiBase()}${resultUrl}`;
-    const res = await fetch(absolute, {
-      headers: token ? { Authorization: `Bearer ${token}` } : {},
-    });
-    if (!res.ok) throw new ApiError(res.status, await errorText(res));
-    return res.blob();
+    const base = await getApiBase();
+    const path = resultUrl.startsWith('http')
+      ? resultUrl.startsWith(base)
+        ? resultUrl.slice(base.length)
+        : new URL(resultUrl).pathname + new URL(resultUrl).search
+      : resultUrl;
+    const call = async () => {
+      const token = await authService.getAccessToken();
+      return backendFetchBinary(path, token ? { Authorization: `Bearer ${token}` } : {});
+    };
+    try {
+      return await call();
+    } catch (e) {
+      if (await authService.refreshSession()) return call();
+      throw e;
+    }
   },
 
-  /** Dodo Payments checkout (backend integration point; 503 until configured). */
-  async createCheckout(packId: string): Promise<string> {
-    const data = await request<{ checkout_url: string }>('/payments/dodo/checkout', {
-      method: 'POST', body: JSON.stringify({ pack_id: packId }),
+  /**
+   * Local-testing top-up: credits are added directly by the backend
+   * (no payment provider in this environment) and recorded in the ledger.
+   */
+  async devTopUp(amount: number): Promise<number> {
+    const data = await request<{ balance: number }>('/credits/topup', {
+      method: 'POST', jsonBody: { amount },
     });
-    return data.checkout_url;
+    return data.balance;
   },
 };

@@ -331,7 +331,60 @@ def _provider_error_detail(response: httpx.Response, api_key: str) -> str:
 
 
 def _parse_numbered(content: str, n: int) -> list[str]:
-    lines = [re.sub(r"^\s*\d+[\).\s-]+", "", ln).strip() for ln in content.splitlines() if ln.strip()]
-    if len(lines) < n:
-        lines += [""] * (n - len(lines))
-    return lines[:n]
+    """Parse a numbered translation response without truncating long entries.
+
+    A single speech bubble may contain several wrapped lines.  The previous
+    parser treated every non-empty line as a separate translation and then cut
+    the list at ``n``, which silently dropped text.  Here, continuation lines
+    are joined back into their numbered block.
+    """
+
+    if n <= 0:
+        return []
+    items: list[dict[str, object]] = []
+    current: dict[str, object] | None = None
+    numbered_pattern = re.compile(r"^\s*(\d+)\s*[\).:\-]\s*(.*)$")
+    for raw_line in content.splitlines():
+        line = raw_line.strip()
+        if not line:
+            if current is not None:
+                lines = current["lines"]
+                if isinstance(lines, list):
+                    lines.append("")
+            continue
+        match = numbered_pattern.match(raw_line)
+        if match:
+            current = {"number": int(match.group(1)), "lines": [match.group(2)]}
+            items.append(current)
+        elif current is None:
+            current = {"number": len(items) + 1, "lines": [line]}
+            items.append(current)
+        else:
+            lines = current["lines"]
+            if isinstance(lines, list):
+                lines.append(line)
+
+    def text_of(item: dict[str, object]) -> str:
+        lines = item.get("lines")
+        if not isinstance(lines, list):
+            return ""
+        return "\n".join(str(line) for line in lines).strip()
+
+    if not items:
+        return [""] * n
+
+    if len(items) == 1 and n > 1:
+        # The provider ignored numbering. Keep the old line-oriented fallback,
+        # but only after trying to use the single block as the first answer.
+        lines = [line.strip() for line in content.splitlines() if line.strip()]
+        if len(lines) >= n:
+            return lines[:n]
+
+    by_number = {int(item["number"]): text_of(item) for item in items}
+    if all(index in by_number for index in range(1, n + 1)):
+        return [by_number[index] for index in range(1, n + 1)]
+
+    texts = [text_of(item) for item in items]
+    if len(texts) < n:
+        texts += [""] * (n - len(texts))
+    return texts[:n]

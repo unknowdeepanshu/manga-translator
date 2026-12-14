@@ -11,6 +11,7 @@ import numpy as np
 
 from app.services.image_preprocessing import preprocess
 from app.services.ocr_engine import recognize_image
+from app.services.segmented_inference import recognize_image_segmented
 from app.utils.geometry import (
     bbox_center,
     iou_bbox,
@@ -669,7 +670,11 @@ def _refine_bubble(
         if index >= 2 and old_regions and _pool_overlaps_old(pool, old_regions):
             break
         try:
-            raw = recognize_image(variant_image, language)
+            # A narration box can be taller than the model input cap too;
+            # segment it while keeping crops in the balloon's coordinate space.
+            raw, _segmentation = recognize_image_segmented(
+                variant_image, language, recognizer=recognize_image
+            )
         except Exception:  # noqa: BLE001
             continue
         variants_used.append(name)

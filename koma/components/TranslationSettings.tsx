@@ -56,7 +56,11 @@ export function TranslationSettings({ selectedCount, initialLang, error, onConfi
 
       <div className="rounded-lg bg-koma-sand-soft px-2.5 py-2 text-[12px] space-y-0.5">
         {loading && <div className="text-koma-muted">Checking credits…</div>}
-        {estimateError && <div className="text-koma-danger">{estimateError}</div>}
+        {estimateError && (
+          <div className="text-koma-muted">
+            Credit checks are not available on this backend. Translation is open — continue below.
+          </div>
+        )}
         {estimate && (
           <>
             <div className="flex justify-between"><span className="text-koma-muted">Balance</span><span className="font-medium">{estimate.balance} credits</span></div>
@@ -69,7 +73,7 @@ export function TranslationSettings({ selectedCount, initialLang, error, onConfi
             )}
           </>
         )}
-        {!user && <div className="text-koma-danger">Sign in from the Koma popup to translate.</div>}
+        {!user && !estimateError && <div className="text-koma-muted">Sign-in is optional for this translation backend.</div>}
         {insufficient && <div className="text-koma-danger">Not enough credits for these images.</div>}
       </div>
 
@@ -81,7 +85,7 @@ export function TranslationSettings({ selectedCount, initialLang, error, onConfi
         <KButton variant="secondary" className="flex-1" onClick={onBack}>Back</KButton>
         <KButton
           variant="primary" className="flex-1"
-          disabled={!user || selectedCount === 0 || loading || Boolean(insufficient)}
+          disabled={selectedCount === 0 || loading || Boolean(insufficient)}
           onClick={() => onConfirm(lang)}
         >
           Translate

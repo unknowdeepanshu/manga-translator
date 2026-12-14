@@ -6,7 +6,7 @@ from fastapi import APIRouter, HTTPException
 
 from app.api.language import detect_language_for_image
 from app.schemas.ocr import ManualRegionRequest, OcrCorrectionRequest, OcrOptions
-from app.services.bubble_detector import detect_bubbles
+from app.services.bubble_detector import detect_bubbles, match_regions_to_bubbles
 from app.services.bubble_ocr import (
     is_weak_text,
     refine_ocr_with_bubbles,
@@ -15,6 +15,7 @@ from app.services.bubble_ocr import (
 from app.services.image_composer import debug_overlay
 from app.services.image_preprocessing import ocr_variants
 from app.services.ocr_engine import recognize_image
+from app.services.segmented_inference import recognize_image_segmented
 from app.services.text_segmentation import crop_polygon
 from app.storage.local_storage import new_id, store, timed
 from app.utils.geometry import bbox_to_polygon, polygon_to_bbox, text_orientation
@@ -123,7 +124,11 @@ def _retry_region(
     best_score = _retry_score(text, confidence, language)
     for name, variant_image in ocr_variants(crop).items():
         try:
-            retry = recognize_image(variant_image, language)
+            # Tall vertical columns are segmented like the full page; the
+            # returned coordinates stay local to this crop.
+            retry, _segmentation = recognize_image_segmented(
+                variant_image, language, recognizer=recognize_image
+            )
         except Exception:  # noqa: BLE001
             continue
         candidate_text, candidate_confidence = _merge_ocr_lines(
@@ -158,24 +163,49 @@ def run_ocr(options: OcrOptions):
         raise HTTPException(404, str(exc)) from exc
     requested_language = options.language or meta.get("source_lang") or "ja"
     language_detection = None
+    segmentation: dict | None = None
+
+    def full_ocr(language_code: str) -> list[dict]:
+        """Recognise the whole page, splitting it before the model input cap."""
+
+        nonlocal segmentation
+        regions, metadata = recognize_image_segmented(
+            image, language_code, recognizer=recognize_image
+        )
+        segmentation = metadata
+        return regions
+
     if requested_language.strip().lower() == "auto":
         saved_detection = meta.get("language_detection")
         if meta.get("source_lang") != "auto" and saved_detection:
             language_detection = saved_detection
             lang = normalize_source_lang(meta["source_lang"])
             try:
-                raw = recognize_image(image, lang)
+                raw = full_ocr(lang)
             except Exception as exc:  # noqa: BLE001
                 store.bump_stat("ocr_failed")
                 raise HTTPException(500, f"OCR failed: {exc}") from exc
         else:
             language_detection = detect_language_for_image(options.image_id, image)
             lang = language_detection["language"]
-            raw = language_detection["regions"]
+            # Missing ``regions_complete`` means an older/synthetic detection
+            # payload whose regions already cover the image.
+            if language_detection.get("regions_complete", True) and language_detection.get(
+                "regions"
+            ):
+                # The language probe already recognised the whole page.
+                raw = language_detection["regions"]
+                segmentation = language_detection.get("segmentation")
+            else:
+                try:
+                    raw = full_ocr(lang)
+                except Exception as exc:  # noqa: BLE001
+                    store.bump_stat("ocr_failed")
+                    raise HTTPException(500, f"OCR failed: {exc}") from exc
     else:
         lang = normalize_source_lang(requested_language)
         try:
-            raw = recognize_image(image, lang)
+            raw = full_ocr(lang)
         except Exception as exc:  # noqa: BLE001
             store.bump_stat("ocr_failed")
             raise HTTPException(500, f"OCR failed: {exc}") from exc
@@ -190,6 +220,8 @@ def run_ocr(options: OcrOptions):
     warnings: list[str] = (
         list(language_detection.get("warnings", [])) if language_detection else []
     )
+    if segmentation:
+        warnings.extend(segmentation.get("warnings") or [])
 
     # Keep everything in the coordinate space of the image that was actually
     # passed to OCR.  The preprocessing step may have resized or rotated it.
@@ -217,14 +249,23 @@ def run_ocr(options: OcrOptions):
 
     bubbles: list[dict] = []
     bubble_diagnostics = None
-    if options.bubble_refinement and not options.region_ids:
+    if (options.bubble_refinement or options.region_type_detection) and not options.region_ids:
         try:
             bubbles, bubble_warnings = detect_bubbles(image, working)
             warnings.extend(bubble_warnings)
-            working, refine_warnings, bubble_diagnostics = refine_ocr_with_bubbles(
-                image, working, bubbles, lang, options.confidence_threshold
-            )
-            warnings.extend(refine_warnings)
+            if options.bubble_refinement:
+                working, refine_warnings, bubble_diagnostics = refine_ocr_with_bubbles(
+                    image, working, bubbles, lang, options.confidence_threshold
+                )
+                warnings.extend(refine_warnings)
+            if options.region_type_detection:
+                working, match_warnings = match_regions_to_bubbles(
+                    working,
+                    bubbles,
+                    image_shape=image.shape[:2],
+                    image_bgr=image,
+                )
+                warnings.extend(match_warnings)
         except Exception as exc:  # noqa: BLE001
             warnings.append(f"Speech-bubble OCR refinement was skipped: {exc}")
 
@@ -299,6 +340,7 @@ def run_ocr(options: OcrOptions):
         "language": lang,
         "low_confidence_count": low,
         "warnings": warnings,
+        "segmentation": segmentation,
         "bubble_refinement": bubble_diagnostics,
         "language_detection": (
             {key: value for key, value in language_detection.items() if key != "regions"}

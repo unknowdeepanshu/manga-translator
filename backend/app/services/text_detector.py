@@ -4,34 +4,45 @@ from typing import Any
 
 import numpy as np
 
-from app.services.image_tiling import iter_tiles
 from app.services.ocr_engine import detect_image
-from app.utils.geometry import nms_polygons, offset_polygon, polygon_to_bbox, text_orientation
+from app.services.segmented_inference import detect_image_segmented
+from app.utils.geometry import nms_polygons, polygon_to_bbox, text_orientation
 
 
 def detect_text_regions(
     image_bgr: np.ndarray,
     use_tiling: bool = True,
     min_confidence: float = 0.3,
-) -> tuple[list[dict[str, Any]], bool]:
-    h, _w = image_bgr.shape[:2]
-    tiled = bool(use_tiling and h > 1800)
-    raw: list[dict[str, Any]] = []
-    if tiled:
-        for ox, oy, tile in iter_tiles(image_bgr):
-            for region in detect_image(tile):
-                poly = offset_polygon(region["polygon"], ox, oy)
-                raw.append({**region, "polygon": poly, "confidence": float(region.get("confidence") or 0.85)})
-    else:
-        for region in detect_image(image_bgr):
-            raw.append({**region, "confidence": float(region.get("confidence") or 0.85)})
+) -> tuple[list[dict[str, Any]], bool, dict[str, Any] | None]:
+    """Detect text boxes, splitting tall pages before the model input cap.
 
-    polygons = [r["polygon"] for r in raw]
-    scores = [float(r.get("confidence") or 0.0) for r in raw]
+    ``use_tiling`` keeps the previous API meaning: allow the image to be
+    processed in pieces.  The pieces are now derived from the page height and
+    the detector's real 4000 px limit instead of a fixed 1600 px tile, so a
+    text block that crosses a cut is seen completely in at least one piece and
+    partial copies are merged by geometry.
+    """
+
+    warnings: list[str] = []
+    segmentation: dict[str, Any] | None = None
+    if use_tiling:
+        raw, segmentation = detect_image_segmented(image_bgr)
+        tiled = bool(segmentation.get("applied"))
+        warnings.extend(segmentation.get("warnings") or [])
+    else:
+        raw = [
+            {**region, "confidence": float(region.get("confidence") or 0.85)}
+            for region in detect_image(image_bgr)
+        ]
+        tiled = False
+
+    candidates = [region for region in raw if region.get("polygon")]
+    polygons = [region["polygon"] for region in candidates]
+    scores = [float(region.get("confidence") or 0.0) for region in candidates]
     keep = nms_polygons(polygons, scores, iou_thresh=0.45) if polygons else []
     regions: list[dict[str, Any]] = []
     for idx, i in enumerate(keep):
-        item = raw[i]
+        item = candidates[i]
         conf = float(item.get("confidence") or 0.0)
         if conf and conf < min_confidence:
             continue
@@ -46,4 +57,6 @@ def detect_text_regions(
                 "enabled": True,
             }
         )
-    return regions, tiled
+    if segmentation is not None:
+        segmentation["warnings"] = warnings
+    return regions, tiled, segmentation

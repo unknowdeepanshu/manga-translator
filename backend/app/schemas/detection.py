@@ -26,5 +26,6 @@ class DetectionResponse(BaseModel):
     count: int
     elapsed_ms: float
     tiled: bool
+    segmentation: dict | None = None
     visualization_url: str | None = None
     warnings: list[str] = Field(default_factory=list)

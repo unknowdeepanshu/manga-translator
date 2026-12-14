@@ -9,6 +9,7 @@ class OcrOptions(BaseModel):
     use_preprocessed: bool = False
     retry_low_confidence: bool = True
     bubble_refinement: bool = True
+    region_type_detection: bool = False
     confidence_threshold: float = 0.5
     region_ids: list[str] | None = None
 

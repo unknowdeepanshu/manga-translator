@@ -11,6 +11,9 @@ interface Props {
   onDownload: (id: string) => void;
   onToggleDisplay: (id: string, original: boolean) => void;
   onEditRegions: (id: string) => void;
+  /** Manual fallback: mark a missed region and send only that crop. */
+  onMarkRegion: (id: string) => void;
+  onView: (id: string) => void;
   editingRegions: boolean;
 }
 
@@ -102,6 +105,14 @@ export function ImagePreview(p: Props) {
         >
           Download
         </button>
+        <button
+          type="button"
+          onClick={() => p.onMarkRegion(c.id)}
+          className="rounded px-1.5 py-0.5 text-[10px] font-medium text-koma-ink hover:bg-koma-sand-soft cursor-pointer"
+          title="Mark a region (manual fallback for text that automatic OCR missed)"
+        >
+          Mark
+        </button>
         {done && (
           <>
             <button
@@ -110,6 +121,14 @@ export function ImagePreview(p: Props) {
               className="rounded px-1.5 py-0.5 text-[10px] font-medium text-koma-ink hover:bg-koma-sand-soft cursor-pointer"
             >
               {c.showingOriginal ? 'Translated' : 'Original'}
+            </button>
+            <button
+              type="button"
+              onClick={() => p.onView(c.id)}
+              className="rounded px-1.5 py-0.5 text-[10px] font-medium text-koma-ink hover:bg-koma-sand-soft cursor-pointer"
+              title="Open the cleaned image with translated CSS overlays"
+            >
+              View
             </button>
             {c.regions?.length ? (
               <button

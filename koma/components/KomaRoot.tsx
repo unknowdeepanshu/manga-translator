@@ -8,8 +8,14 @@ import { imageStore } from '~/stores/image-store';
 import { popupStore } from '~/stores/popup-store';
 import { translationStore } from '~/stores/translation-store';
 import { extractImage, downloadOriginal } from '~/services/image-extractor';
-import { setShowingOriginal, renderRegionOverlay } from '~/services/translated-display';
+import {
+  EDIT_REGION_EVENT,
+  renderRegionOverlay,
+  setShowingOriginal,
+  type EditRegionEventDetail,
+} from '~/services/translated-display';
 import { ScreenshotOverlay } from './ScreenshotOverlay';
+import type { RegionEdit } from './TextEditor';
 
 const POS_KEY = 'koma:launcher-pos';
 const LAUNCHER_SIZE = 52;
@@ -44,7 +50,10 @@ function KomaActive() {
   const [launcherPos, setLauncherPos] = useState<Pos | null>(null);
   const [panelOffset, setPanelOffset] = useState<Pos>({ x: -(PANEL_W + 10), y: 0 });
   const [editingCandidateId, setEditingCandidateId] = useState<string | undefined>(undefined);
+  const [editingRegionId, setEditingRegionId] = useState<string | undefined>(undefined);
+  const [viewingCandidateId, setViewingCandidateId] = useState<string | undefined>(undefined);
   const [screenshotMode, setScreenshotMode] = useState(false);
+  const [markMode, setMarkMode] = useState(false);
   const [creditRefreshKey, setCreditRefreshKey] = useState(0);
   const [resizeTick, setResizeTick] = useState(0);
   const prevStatus = useRef<string | undefined>(undefined);
@@ -174,37 +183,88 @@ function KomaActive() {
   }, []);
   const handleEditRegions = useCallback((id: string) => {
     setEditingCandidateId((cur) => (cur === id ? undefined : id));
+    setEditingRegionId(undefined);
   }, []);
 
-  const handleSaveRegion = useCallback((candidateId: string, regionId: string, text: string, fontSize: number, fontFamily: string) => {
+  const handleOpenEditor = useCallback((id: string, regionId?: string) => {
+    setViewingCandidateId(undefined);
+    setEditingCandidateId(id);
+    setEditingRegionId(regionId);
+    translationStore.set({ step: 'images' });
+    setOpen(true);
+  }, []);
+
+  const applyRegionEdit = useCallback((candidateId: string, regionId: string, patch: RegionEdit) => {
     const c = imageStore.get(candidateId);
     if (!c?.regions) return;
-    c.regions = c.regions.map((r) => (r.id === regionId ? { ...r, text, fontSize, fontFamily: fontFamily || undefined } : r));
+    c.regions = c.regions.map((r) => (r.id === regionId ? { ...r, ...patch } : r));
     imageStore.patch(candidateId, { regions: c.regions });
+    // CSS-only update: no OCR, removal, inpainting, or image reprocessing.
     renderRegionOverlay(c);
   }, []);
+
+  const handleSaveRegion = useCallback((candidateId: string, regionId: string, patch: RegionEdit) => {
+    applyRegionEdit(candidateId, regionId, patch);
+  }, [applyRegionEdit]);
 
   const openScreenshot = useCallback(() => {
     setOpen(false); // panel hidden during selection; restored afterwards
     setEditingCandidateId(undefined);
+    setMarkMode(false);
+    setScreenshotMode(true);
+  }, []);
+
+  const openMarkRegion = useCallback((id: string) => {
+    const c = imageStore.get(id);
+    c?.element?.scrollIntoView({ block: 'center', inline: 'center' });
+    setOpen(false);
+    setEditingCandidateId(undefined);
+    setViewingCandidateId(undefined);
+    setMarkMode(true);
     setScreenshotMode(true);
   }, []);
 
   const confirmScreenshot = useCallback((blob: Blob, width: number, height: number) => {
-    imageStore.addScreenshot(blob, width, height);
+    const id = imageStore.addScreenshot(blob, width, height);
     setScreenshotMode(false);
+    setMarkMode(false);
     setOpen(true);
-  }, []);
+    // Manual fallback: run the normal OCR → removal → translation pipeline on
+    // just the marked crop and return a new editable overlay.
+    translationStore.set({ error: undefined });
+    void retryCandidates([id]);
+  }, [retryCandidates]);
 
   const cancelScreenshot = useCallback(() => {
     setScreenshotMode(false);
+    setMarkMode(false);
     setOpen(true);
   }, []);
+
+  const handleView = useCallback((id: string) => {
+    setViewingCandidateId(id);
+    setEditingCandidateId(undefined);
+  }, []);
+  const handleCloseView = useCallback(() => setViewingCandidateId(undefined), []);
+
+  // Page overlays dispatch this when a translated region is clicked.
+  useEffect(() => {
+    const onEdit = (event: Event) => {
+      const detail = (event as CustomEvent<EditRegionEventDetail>).detail;
+      if (detail?.candidateId) handleOpenEditor(detail.candidateId, detail.regionId);
+    };
+    window.addEventListener(EDIT_REGION_EVENT, onEdit);
+    return () => window.removeEventListener(EDIT_REGION_EVENT, onEdit);
+  }, [handleOpenEditor]);
 
   return (
     <div className="koma-root pointer-events-none" data-koma-ui="root" style={{ pointerEvents: 'none' }}>
       {screenshotMode && (
-        <ScreenshotOverlay onConfirm={confirmScreenshot} onCancel={cancelScreenshot} />
+        <ScreenshotOverlay
+          mode={markMode ? 'mark' : 'screenshot'}
+          onConfirm={confirmScreenshot}
+          onCancel={cancelScreenshot}
+        />
       )}
       <ImageSelectionPanel
         open={open}
@@ -216,7 +276,13 @@ function KomaActive() {
         error={tState.error}
         creditRefreshKey={creditRefreshKey}
         editingCandidateId={editingCandidateId}
-        onClose={() => { setOpen(false); setEditingCandidateId(undefined); }}
+        editingRegionId={editingRegionId}
+        viewingCandidateId={viewingCandidateId}
+        onClose={() => {
+          setOpen(false);
+          setEditingCandidateId(undefined);
+          setViewingCandidateId(undefined);
+        }}
         onDrag={moveGroup}
         onDragEnd={persistLauncherPos}
         onToggle={toggle}
@@ -231,6 +297,11 @@ function KomaActive() {
         onDownload={(id) => void handleDownload(id)}
         onToggleDisplay={handleToggleDisplay}
         onEditRegions={handleEditRegions}
+        onOpenEditor={handleOpenEditor}
+        onMarkRegion={openMarkRegion}
+        onView={handleView}
+        onCloseView={handleCloseView}
+        onChangeRegion={applyRegionEdit}
         onSaveRegion={handleSaveRegion}
         onOpenSettings={() => translationStore.set({ step: 'settings', error: undefined })}
         onBackToImages={() => translationStore.set({ step: 'images', error: undefined })}

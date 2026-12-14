@@ -9,7 +9,7 @@ import { popupStore } from '~/stores/popup-store';
 import type { TranslationHistoryItem } from '~/types/translation';
 
 export function App() {
-  const { user, provider, loading } = authStore.useAuthState();
+  const { user, loading } = authStore.useAuthState();
   const { enabled: popupEnabled, loaded: popupLoaded } = popupStore.usePopupState();
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
@@ -35,9 +35,10 @@ export function App() {
     finally { setBusy(false); }
   };
 
-  const buyCredits = () => run(async () => {
-    const url = await translationApi.createCheckout('credits-100');
-    await chrome.tabs.create({ url });
+  const addTestCredits = () => run(async () => {
+    const balance = await translationApi.devTopUp(100);
+    setBalance(balance);
+    setNotice(`Added 100 test credits. Balance: ${balance}.`);
   });
 
   return (
@@ -86,11 +87,11 @@ export function App() {
           <div className="flex items-center justify-between rounded-xl bg-koma-panel px-3 py-2 ring-1 ring-koma-border">
             <div className="min-w-0">
               <div className="truncate text-[13px] font-medium">{user.email}</div>
-              <div className="text-[11px] text-koma-muted">{provider === 'supabase' ? 'Supabase account' : 'Local backend account'}</div>
+              <div className="text-[11px] text-koma-muted">Local backend account</div>
             </div>
             <KButton variant="ghost" disabled={busy} onClick={() => void run(async () => { await authService.signOut(); })}>Sign out</KButton>
           </div>
-          <KButton variant="secondary" className="w-full" disabled={busy} onClick={buyCredits}>Buy credits</KButton>
+          <KButton variant="secondary" className="w-full" disabled={busy} onClick={addTestCredits}>Add 100 test credits</KButton>
           {error && <p className="text-[12px] text-koma-danger">{error}</p>}
           {notice && <p className="text-[12px] text-koma-muted">{notice}</p>}
 
@@ -132,9 +133,7 @@ export function App() {
             </KButton>
           </div>
           <p className="text-[11px] text-koma-muted">
-            {provider === 'supabase'
-              ? 'Account via Supabase.'
-              : 'Using the local Python backend for accounts (configure Supabase env vars for production).'}
+            Using the local Python backend for accounts — the same account works on the website.
           </p>
         </form>
       )}

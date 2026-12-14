@@ -4,9 +4,43 @@ import math
 import time
 from typing import Any
 
+from app.services.image_segments import (
+    ImageSegment,
+    language_probe_segments,
+    merge_segment_regions,
+    plan_vertical_segments,
+    segment_slice,
+    segmentation_metadata,
+)
 from app.services.ocr_engine import recognize_image
 
 LANGUAGES = ("ja", "ko", "zh", "en")
+
+
+def _language_probes(
+    image: Any,
+) -> tuple[list[Any], list[ImageSegment] | None, bool]:
+    """Return representative crops and whether they cover the whole page.
+
+    Running four OCR models on every segment of a 16000 px webtoon is far too
+    expensive.  The first, middle and last segments normally contain enough
+    dialogue to identify the script; when the page fits in one model input,
+    the crop is the full image and the recognised regions are complete.
+    """
+
+    shape = getattr(image, "shape", None)
+    if not shape or len(shape) < 2:
+        return [image], None, True
+    height, width = int(shape[0]), int(shape[1])
+    if width <= 0 or height <= 0:
+        return [image], None, True
+    segments = plan_vertical_segments(width, height)
+    if len(segments) <= 1:
+        return [image], segments, True
+    probes = language_probe_segments(segments, max_probes=3)
+    return [segment_slice(image, segment) for segment in probes], segments, (
+        len(probes) == len(segments)
+    )
 
 
 def _script_counts(text: str) -> dict[str, int]:
@@ -69,11 +103,18 @@ def detect_image_language(image: Any) -> dict[str, Any]:
     started = time.perf_counter()
     candidates: list[dict[str, Any]] = []
     candidate_regions: dict[str, list[dict[str, Any]]] = {}
+    candidate_segments: dict[str, list[list[dict[str, Any]]]] = {}
     warnings: list[str] = []
+    probes, segments, complete = _language_probes(image)
 
     for language in LANGUAGES:
         try:
-            regions = recognize_image(image, language)
+            regions: list[dict[str, Any]] = []
+            per_probe: list[list[dict[str, Any]]] = []
+            for probe in probes:
+                probe_regions = recognize_image(probe, language)
+                per_probe.append(probe_regions)
+                regions.extend(probe_regions)
         except Exception as exc:  # noqa: BLE001
             warnings.append(f"{language} OCR candidate failed: {exc}")
             continue
@@ -87,6 +128,7 @@ def detect_image_language(image: Any) -> dict[str, Any]:
             }
         )
         candidate_regions[language] = regions
+        candidate_segments[language] = per_probe
 
     candidates.sort(key=lambda candidate: candidate["score"], reverse=True)
     if not candidates:
@@ -105,11 +147,44 @@ def detect_image_language(image: Any) -> dict[str, Any]:
         warnings.append(
             "Language candidates are close; review the detected language or select it manually."
         )
+    merged_regions = candidate_regions[best["language"]]
+    merge_report = None
+    if segments is not None and len(segments) > 1 and complete:
+        # Every segment was probed, so the regions can be merged into page
+        # coordinates and reused by OCR instead of running the model twice.
+        height, width = int(image.shape[0]), int(image.shape[1])
+        merged_regions, merge_report = merge_segment_regions(
+            candidate_segments[best["language"]],
+            segments,
+            image_width=width,
+            image_height=height,
+            id_prefix="ocr",
+        )
+        if not merged_regions and candidate_regions[best["language"]]:
+            complete = False
+            merged_regions = candidate_regions[best["language"]]
+
+    segmentation = None
+    if segments is not None:
+        height, width = int(image.shape[0]), int(image.shape[1])
+        segmentation = segmentation_metadata(segments, width=width, height=height)
+        probed = [0]
+        if len(segments) > 1:
+            probed = [
+                segment.index
+                for segment in language_probe_segments(segments, max_probes=3)
+            ]
+        segmentation["segments_probed"] = probed
+        segmentation["regions_complete"] = complete
+        if merge_report is not None:
+            segmentation["merge"] = merge_report
     return {
         "language": best["language"],
         "relative_confidence": round(relative_confidence, 4),
         "candidates": candidates,
         "warnings": warnings,
         "elapsed_ms": round((time.perf_counter() - started) * 1000, 1),
-        "regions": candidate_regions[best["language"]],
+        "regions": merged_regions,
+        "regions_complete": complete,
+        "segmentation": segmentation,
     }

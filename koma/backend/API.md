@@ -1,18 +1,19 @@
 # Koma Backend API Contract
 
-Base URL (local dev): `http://127.0.0.1:8000` — extension defaults to
+Base URL (local dev): `http://127.0.0.1:8001` — extension defaults to
 `/api/v1` under it. All endpoints below are under `/api/v1` unless noted.
-Auth: `Authorization: Bearer <token>` (Supabase access token, or dev-auth JWT).
+Auth: `Authorization: Bearer <token>` (backend-issued JWT). No third-party
+auth service is used in this testing environment. (The main FastAPI backend
+in `../../backend` serves this same contract; this stub mirrors it.)
 
 There was no pre-existing backend in this workspace, so this file defines the
 contract the extension is built against. No other endpoints are assumed.
 
 ## Health
-`GET /health` → `{status, supabase, dodo_configured}`
+`GET /health` → `{status}`
 
 ## Auth
-- `POST /auth/register {email,password}` → `{access_token, token_type, user{id,email}}`
-  (dev-auth mode only; 400 when Supabase mode is on)
+- `POST /auth/register {email,password}` → `{access_token, refresh_token, token_type, user{id,email}, credits}`
 - `POST /auth/login {email,password}` → same shape (401 on bad credentials)
 - `GET /me` → `{user:{id,email}, credits}` (401 if unauthenticated/expired)
 
@@ -44,13 +45,10 @@ contract the extension is built against. No other endpoints are assumed.
 - `GET /jobs` → `{jobs:[{job_id,status,target_lang,source_lang,image_count,created_at}]}` (history)
 - `GET /jobs/{id}/results/{image_id}` → translated image (PNG), owner-only.
 
-## Payments (Dodo — integration point)
-- `POST /payments/dodo/checkout {pack_id}` → `{checkout_url}`.
-  Returns 503 until `DODO_PAYMENTS_API_KEY` + `DODO_PACK_PRODUCTS` are set.
-- `POST /payments/dodo/webhook` — HMAC-SHA256 signature check
-  (`DODO_WEBHOOK_SECRET`); credits the pack on success events. **Verify the
-  exact signing scheme against current Dodo docs before production use.**
-  Returns 503 until configured. No secrets ever ship in the extension.
+## Credits top-up (testing only — no payment provider)
+- `POST /credits/topup {amount}` (authenticated) → `{success, balance, credits, message}`.
+  Adds credits directly and records the change; disable with
+  `ALLOW_DEV_CREDIT_TOPUP=false`.
 
 ## Translation pipeline (server-side, `app/pipeline.py`)
 Preprocess (Pillow autocontrast) → OCR (pytesseract) → script-based source
@@ -70,5 +68,5 @@ never fabricates translated results.
 cd backend
 python -m venv .venv && .venv\Scripts\activate   # Windows
 pip install -r requirements.txt
-uvicorn app.main:app --reload --port 8000
+uvicorn app.main:app --reload --port 8001
 ```

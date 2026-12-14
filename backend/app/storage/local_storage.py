@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import threading
 import time
@@ -14,6 +15,22 @@ from app.config import OUTPUT_DIR, UPLOAD_DIR, ensure_dirs
 _lock = threading.Lock()
 STATS_FILE = OUTPUT_DIR / "_stats.json"
 HISTORY_FILE = OUTPUT_DIR / "_history.json"
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    """Write JSON/text so an interrupted request cannot leave a partial file."""
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp_path = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+    try:
+        temp_path.write_text(text, encoding="utf-8")
+        os.replace(temp_path, path)
+    finally:
+        if temp_path.exists():
+            try:
+                temp_path.unlink()
+            except OSError:
+                pass
 
 
 def utcnow() -> str:
@@ -44,7 +61,7 @@ class LocalStore:
     def save_meta(self, image_id: str, meta: dict[str, Any]) -> dict[str, Any]:
         meta = {**meta, "updated_at": utcnow()}
         path = self.meta_path(image_id)
-        path.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+        _atomic_write_text(path, json.dumps(meta, ensure_ascii=False, indent=2))
         return meta
 
     def load_meta(self, image_id: str) -> dict[str, Any]:
@@ -59,7 +76,7 @@ class LocalStore:
 
     def save_json(self, image_id: str, name: str, payload: Any) -> Path:
         path = self.output_dir(image_id) / name
-        path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        _atomic_write_text(path, json.dumps(payload, ensure_ascii=False, indent=2))
         return path
 
     def load_json(self, image_id: str, name: str) -> Any | None:
@@ -133,8 +150,9 @@ class LocalStore:
         return json.loads(path.read_text(encoding="utf-8"))
 
     def _write_json(self, path: Path, payload: Any) -> None:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        _atomic_write_text(
+            path, json.dumps(payload, ensure_ascii=False, indent=2)
+        )
 
 
 store = LocalStore()

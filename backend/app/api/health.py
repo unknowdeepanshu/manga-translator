@@ -2,6 +2,7 @@
 
 from fastapi import APIRouter
 
+from app.core.concurrency import concurrency_status
 from app.services.ocr_engine import ocr_status
 from app.services.text_renderer import available_fonts
 from app.storage.local_storage import store
@@ -31,6 +32,7 @@ def health():
         "backend": "fastapi",
         "ocr": ocr,
         "modules": MODULES,
+        "concurrency": concurrency_status(),
         "fonts": available_fonts(),
         "stats": {
             "images": stats.get("image_count", 0),

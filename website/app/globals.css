@@ -1,0 +1,18 @@
+@import "tailwindcss";
+
+/* Tailwind v4 (installed) uses the CSS-first `@import "tailwindcss"` syntax.
+   The previous `@tailwind base/components/utilities` directives are v3
+   syntax and generate no utilities under Tailwind v4. */
+
+@layer base {
+  body {
+    @apply bg-slate-50 text-slate-900 antialiased;
+  }
+
+  /* Visible keyboard focus everywhere (the old pages relied on the stray
+     `js-focus-visible` polyfill class injected by a browser extension). */
+  :focus-visible {
+    outline: 2px solid var(--color-blue-600);
+    outline-offset: 2px;
+  }
+}

@@ -7,6 +7,8 @@ const MIN_SIZE = 24;
 interface Props {
   onConfirm: (blob: Blob, width: number, height: number) => void;
   onCancel: () => void;
+  /** "mark" is the manual fallback for text the automatic OCR missed. */
+  mode?: 'screenshot' | 'mark';
 }
 
 /**
@@ -14,7 +16,7 @@ interface Props {
  * drag a rectangle -> preview -> confirm/cancel. Only the visible area can
  * be captured. The panel is hidden while this is active and restored after.
  */
-export function ScreenshotOverlay({ onConfirm, onCancel }: Props) {
+export function ScreenshotOverlay({ onConfirm, onCancel, mode = 'screenshot' }: Props) {
   const [rect, setRect] = useState<VisibleRect | null>(null);
   const [previewUrl, setPreviewUrl] = useState<string | null>(null);
   const [blob, setBlob] = useState<Blob | null>(null);
@@ -95,7 +97,11 @@ export function ScreenshotOverlay({ onConfirm, onCancel }: Props) {
     >
       <div className="pointer-events-none absolute inset-x-0 top-3 flex justify-center">
         <div className="rounded-full bg-koma-ink/85 px-4 py-1.5 text-[12px] font-medium text-white shadow">
-          {capturing ? 'Capturing…' : 'Drag to select a manga image region · Esc to cancel'}
+          {capturing
+            ? 'Capturing…'
+            : mode === 'mark'
+              ? 'Mark text the automatic OCR missed · drag a rectangle · Esc to cancel'
+              : 'Drag to select a manga image region · Esc to cancel'}
         </div>
       </div>
 
@@ -122,7 +128,9 @@ export function ScreenshotOverlay({ onConfirm, onCancel }: Props) {
       {previewUrl && blob && (
         <div className="absolute inset-x-0 bottom-5 flex justify-center">
           <div className="w-[min(520px,92vw)] rounded-2xl border border-koma-border bg-koma-bg p-3 shadow-[0_8px_32px_rgba(36,35,33,0.3)]">
-            <div className="mb-2 text-[12px] font-semibold">Captured region — add to selection?</div>
+            <div className="mb-2 text-[12px] font-semibold">
+              {mode === 'mark' ? 'Marked region — detect and translate it?' : 'Captured region — add to selection?'}
+            </div>
             <img
               src={previewUrl} alt="Screenshot preview"
               onLoad={(e) => setDims({ width: e.currentTarget.naturalWidth, height: e.currentTarget.naturalHeight })}
@@ -134,7 +142,7 @@ export function ScreenshotOverlay({ onConfirm, onCancel }: Props) {
                 variant="primary" className="flex-1"
                 onClick={() => onConfirm(blob, dims?.width ?? Math.round(rect?.width ?? 0), dims?.height ?? Math.round(rect?.height ?? 0))}
               >
-                Add image
+                {mode === 'mark' ? 'Translate region' : 'Add image'}
               </KButton>
             </div>
           </div>

@@ -74,13 +74,29 @@ To translate with Groq, put a newly created key in `backend/.env` as `GROQ_API_K
 | Render                    | POST   | `/api/v1/render`           |
 | Full pipeline             | POST   | `/api/v1/process`          |
 
+### Primary APIs
+
+Three independent endpoints wrap the same tested OCR, restoration, and translation services for direct frontend/extension use. They accept JSON, and each can also accept `multipart/form-data` with a `file` upload (except translation, which is text-only).
+
+| Purpose             | Method | Path                            | Returns |
+| ------------------ | ------ | ------------------------------- | ------- |
+| OCR / detection    | POST   | `/api/v1/ocr/detect`            | `text_regions[]` with `region_id`, `original_text`, `bbox`, `polygon`, `position`, `source_language`, `region_type`, `confidence`, `orientation`, `reading_direction` |
+| Text removal       | POST   | `/api/v1/text-removal/apply`    | cleaned image URL, dimensions, per-region `status`/`removed`/`mask_pixels`, mask artifacts |
+| Translation overlay | POST   | `/api/v1/translation/overlay`   | CSS overlay JSON: `image`, `source_language`, `target_language`, `text_regions[]` with `translated_text`, pixel `position`, CSS `style`, and per-region `render` flags |
+
+- `ocr/detect` accepts `image_id` or a `file`; source language defaults to auto-detection and region types use `speech_bubble`, `narration_box`, `floating_text`, `sound_effect`, or `unknown`.
+- `text-removal/apply` accepts `image_id` plus either explicit `regions` or `region_ids` from prior OCR, and never overwrites the original upload.
+- `translation/overlay` accepts explicit `regions` or an `image_id` with stored OCR, plus optional `context`, `glossary`, font bounds, and `writing_mode` (`auto`, `horizontal`, `vertical`). It never draws onto the image; the response is render-ready JSON for the frontend.
+- All three return `success`, `request_id`, `job_id`, and `processing_time_ms`. Errors keep the existing `detail` field for older clients and add a structured `error` object.
+- Concurrency is bounded by `MAX_CONCURRENT_REQUESTS`, `OCR_MAX_CONCURRENCY`, `INPAINT_MAX_CONCURRENCY`/`INPAINT_PROCESS_WORKERS`, and `TRANSLATION_MAX_CONCURRENCY` in `backend/.env`. Requests wait for a free slot for up to `REQUEST_QUEUE_TIMEOUT_SECONDS` (75 s by default, longer than one page's OCR) and then return HTTP 503 with `Retry-After` instead of piling up unbounded work.
+
 Select **Auto-detect** as the source language on upload to identify Japanese, Korean, Chinese, or English during OCR or full-pipeline processing. Detection compares OCR results across supported language models, so the first auto-detection may take longer while models are loaded. The detected language is saved with the image and used by later stages.
 
 Artifacts live under `backend/outputs/<image_id>/` and stay until you delete the test.
 
 ## Hardware
 
-Designed for **CPU inference**, lazy OCR loading, tiling for long webtoons, and sequential processing. Do not expect GPU.
+Designed for **CPU inference**, lazy OCR loading, tiling for long webtoons, and bounded concurrency. Do not expect GPU.
 
 ## Accuracy
 

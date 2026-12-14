@@ -1,13 +1,18 @@
 import type { BackgroundRequest, BackgroundResponse } from '~/types/messages';
+import { getApiBase } from '~/services/api-config';
 
 const MAX_BYTES = 25 * 1024 * 1024;
 
 /**
  * Background service worker. Kept deliberately small:
  * - cross-origin image fetch (host_permissions) for extraction/download
+ * - backend API requests proxied from the in-page panel: content-script
+ *   fetches carry the PAGE origin (rejected by the backend's CORS policy),
+ *   while service-worker fetches carry the chrome-extension:// origin the
+ *   backend allows — so panel/translation calls are relayed through here.
  * - visible-tab screenshot capture for protected images
  * - downloads
- * It never sees translation/auth secrets.
+ * It never sees translation/auth secrets beyond the caller's bearer token.
  */
 export default defineBackground(() => {
   chrome.runtime.onMessage.addListener((req: BackgroundRequest, _sender, sendResponse) => {
@@ -37,7 +42,40 @@ async function handle(req: BackgroundRequest): Promise<BackgroundResponse> {
       if (id === undefined) throw new Error('Download was cancelled.');
       return { ok: true, saved: true };
     }
+    case 'koma:api-request': {
+      const base = await getApiBase();
+      const headers = new Headers(req.headers);
+      const init: RequestInit = {
+        method: req.method,
+        headers,
+        signal: AbortSignal.timeout(req.timeoutMs ?? 120_000),
+      };
+      if (req.jsonBody !== undefined) {
+        if (!headers.has('Content-Type')) headers.set('Content-Type', 'application/json');
+        init.body = JSON.stringify(req.jsonBody);
+      } else if (req.files?.length) {
+        const form = new FormData();
+        for (const [key, value] of Object.entries(req.formFields ?? {})) form.append(key, value);
+        for (const file of req.files) {
+          form.append(file.field, new Blob([base64ToBytes(file.dataBase64)], { type: file.contentType }), file.filename);
+        }
+        init.body = form;
+      }
+      const res = await fetch(`${base}${req.path}`, init);
+      if (req.binary) {
+        return { ok: true, status: res.status, dataUrl: await blobToDataUrl(await res.blob()) };
+      }
+      const data = (await res.json().catch(() => null)) as unknown;
+      return { ok: true, status: res.status, data };
+    }
   }
+}
+
+function base64ToBytes(b64: string): ArrayBuffer {
+  const binary = atob(b64);
+  const bytes = new Uint8Array(new ArrayBuffer(binary.length));
+  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+  return bytes.buffer;
 }
 
 async function fetchImageBlob(url: string): Promise<Blob> {

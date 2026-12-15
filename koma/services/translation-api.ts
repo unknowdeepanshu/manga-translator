@@ -58,6 +58,20 @@ async function request<T>(path: string, init: RequestInitLite = {}): Promise<T> 
 interface RawRegion {
   id: string; text: string; original_text?: string; x: number; y: number; width: number; height: number;
   font_size?: number; fontSize?: number; font_family?: string; fontFamily?: string;
+  /** Additive backend metadata (older backends omit these). */
+  bbox?: [number, number, number, number];
+  polygon?: Array<[number, number]>;
+  confidence?: number | null;
+  source_language?: string;
+  source_language_code?: string;
+  region_type?: string;
+  bubble_id?: string | null;
+  bubble_type?: string;
+  orientation?: string;
+  reading_direction?: string;
+  enabled?: boolean;
+  warnings?: string[];
+  translated_text?: string;
 }
 interface RawJobImage {
   image_id: string; status: JobImageResult['status']; progress: number;
@@ -91,6 +105,9 @@ function mapJob(raw: RawJob): TranslationJob {
         x: r.x, y: r.y, width: r.width, height: r.height,
         fontSize: r.font_size ?? r.fontSize ?? 14,
         fontFamily: r.font_family ?? r.fontFamily ?? undefined,
+        regionType: r.region_type,
+        direction: r.orientation === 'vertical' ? 'vertical' : 'horizontal',
+        enabled: r.enabled,
       })),
     })),
   };

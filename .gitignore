@@ -25,3 +25,9 @@ Thumbs.db
 .idea/
 .vscode/
 *.swp
+image_extractor_full.txt
+test_image_extractor.txt
+test_imagepreview.txt
+backend/api_accounts_read.txt
+backend/pytest_output_full.txt
+backend/pytest_output.txt

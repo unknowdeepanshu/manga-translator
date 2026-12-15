@@ -7,9 +7,9 @@ from fastapi import APIRouter, HTTPException
 from app.services.panel_detector import detect_panels
 from app.services.bubble_detector import (
     REGION_TYPES,
-    detect_bubbles,
     match_regions_to_bubbles,
 )
+from app.services.segmented_inference import detect_bubbles_segmented
 from app.storage.local_storage import store, timed
 from app.utils.geometry import polygon_to_bbox
 from app.utils.image_utils import read_image_bgr, write_image
@@ -73,6 +73,13 @@ def _sync_ocr_speech_filter(
             )
             region["enabled"] = is_speech
             matched["enabled"] = is_speech
+        else:
+            # No filtering requested: keep (or restore) every matched region,
+            # including non-speech lettering and regions whose bubble match
+            # failed.  A previous explicit filtered run must not keep regions
+            # hidden once filtering is turned back off.
+            region["enabled"] = True
+            matched["enabled"] = True
     store.save_json(image_id, "ocr.json", ocr)
 
 
@@ -141,7 +148,10 @@ def bubbles_detect(payload: dict):
     image = read_image_bgr(meta["original_path"])
     ocr = store.load_json(image_id, "ocr.json") or store.load_json(image_id, "detection.json")
     regions = list((ocr or {}).get("regions") or [])
-    speech_bubbles_only = bool(payload.get("speech_bubbles_only", True))
+    # Default: keep every OCR region (speech AND non-speech).  Filtering to
+    # speech bubbles is an explicit opt-in so non-speech lettering is never
+    # silently deleted from the cleaned image.
+    speech_bubbles_only = bool(payload.get("speech_bubbles_only", False))
     diagnostics = {}
     output_dir = store.output_dir(image_id)
     debug_images = {}
@@ -155,7 +165,7 @@ def bubbles_detect(payload: dict):
         panel_boxes = [list(p["bbox"]) for p in detect_panels(image)[0]]
     except Exception:  # panel detection is only a hint; never block bubbles
         panel_boxes = []
-    bubbles, warnings = detect_bubbles(
+    bubbles, warnings = detect_bubbles_segmented(
         image,
         regions,
         diagnostics=diagnostics,
@@ -217,7 +227,7 @@ def bubbles_update(payload: dict):
             image_bgr=image,
         )
         speech_bubbles_only = bool(
-            payload.get("speech_bubbles_only", existing.get("speech_bubbles_only", True))
+            payload.get("speech_bubbles_only", existing.get("speech_bubbles_only", False))
         )
         if payload.get("sync_ocr_enabled", True):
             _sync_ocr_speech_filter(image_id, regions, speech_bubbles_only)

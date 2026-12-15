@@ -15,7 +15,10 @@ from app.services.bubble_ocr import (
 from app.services.image_composer import debug_overlay
 from app.services.image_preprocessing import ocr_variants
 from app.services.ocr_engine import recognize_image
-from app.services.segmented_inference import recognize_image_segmented
+from app.services.segmented_inference import (
+    detect_bubbles_segmented,
+    recognize_image_segmented,
+)
 from app.services.text_segmentation import crop_polygon
 from app.storage.local_storage import new_id, store, timed
 from app.utils.geometry import bbox_to_polygon, polygon_to_bbox, text_orientation
@@ -251,7 +254,9 @@ def run_ocr(options: OcrOptions):
     bubble_diagnostics = None
     if (options.bubble_refinement or options.region_type_detection) and not options.region_ids:
         try:
-            bubbles, bubble_warnings = detect_bubbles(image, working)
+            bubbles, bubble_warnings = detect_bubbles_segmented(
+                image, working, detector=detect_bubbles
+            )
             warnings.extend(bubble_warnings)
             if options.bubble_refinement:
                 working, refine_warnings, bubble_diagnostics = refine_ocr_with_bubbles(

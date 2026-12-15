@@ -36,7 +36,9 @@ def process(payload: dict[str, Any]):
     skip = set(payload.get("skip") or [])
     source_lang = payload.get("source_lang") or meta.get("source_lang") or "ja"
     target_lang = payload.get("target_lang") or meta.get("target_lang") or "en"
-    speech_bubbles_only = bool(payload.get("speech_bubbles_only", True))
+    # Keep all detected text by default.  Speech-bubble-only filtering is an
+    # explicit request; otherwise non-speech lettering (SFX, captions) is kept.
+    speech_bubbles_only = bool(payload.get("speech_bubbles_only", False))
     stages: dict[str, Any] = {}
     t0 = timed()
 

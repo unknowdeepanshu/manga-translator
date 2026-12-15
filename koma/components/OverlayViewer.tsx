@@ -16,12 +16,32 @@ interface Props {
  */
 export function OverlayViewer({ candidate, onClose, onEditRegion }: Props) {
   const [viewport, setViewport] = useState({ width: window.innerWidth, height: window.innerHeight });
+  const [isClosing, setIsClosing] = useState(false);
 
   useEffect(() => {
     const onResize = () => setViewport({ width: window.innerWidth, height: window.innerHeight });
     window.addEventListener('resize', onResize);
     return () => window.removeEventListener('resize', onResize);
   }, []);
+
+  // Escape key closes the modal, with guard against double-fires.
+  useEffect(() => {
+    var escTimeout: NodeJS.Timeout;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      // Debounce: ignore if we already scheduled a close in this cycle.
+      if (isClosing) return;
+      setIsClosing(true);
+      onClose();
+      clearTimeout(escTimeout);
+      escTimeout = setTimeout(() => setIsClosing(false), 200);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      clearTimeout(escTimeout);
+    };
+  }, [onClose, isClosing]);
 
   const naturalW = candidate.naturalWidth || candidate.width || 1;
   const naturalH = candidate.naturalHeight || candidate.height || 1;
@@ -84,19 +104,4 @@ export function OverlayViewer({ candidate, onClose, onEditRegion }: Props) {
       </div>
     </div>
   );
-}
-
-/** Parse the shared CSS string into a React style object. */
-function cssStyle(css: string): Record<string, string> {
-  const style: Record<string, string> = {};
-  for (const part of css.split(';')) {
-    const index = part.indexOf(':');
-    if (index <= 0) continue;
-    const key = part.slice(0, index).trim();
-    const value = part.slice(index + 1).trim();
-    if (!key || !value) continue;
-    const camel = key.replace(/-([a-z])/g, (_m, c: string) => c.toUpperCase());
-    style[camel] = value;
-  }
-  return style;
 }

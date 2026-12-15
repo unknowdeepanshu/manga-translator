@@ -6,7 +6,12 @@ from typing import Any, Iterable
 import cv2
 import numpy as np
 
-from app.services.bubble_detector import detect_bubbles
+from app.services.region_normalization import (
+    language_label,
+    normalize_region_type,
+    reading_direction,
+)
+from app.services.segmented_inference import detect_bubbles_segmented
 from app.services.text_remover import (
     _mask_overlay,
     bubble_fill_hints,
@@ -14,64 +19,13 @@ from app.services.text_remover import (
     remove_text,
 )
 from app.utils.geometry import bbox_center, bbox_to_polygon, polygon_to_bbox, text_orientation
-from app.utils.language_utils import SOURCE_LABELS, normalize_source_lang
-
-_REGION_TYPE_MAP = {
-    "speech_bubble": "speech_bubble",
-    "speech": "speech_bubble",
-    "balloon": "speech_bubble",
-    "narration_box": "narration_box",
-    "narration": "narration_box",
-    "caption": "narration_box",
-    "caption_box": "narration_box",
-    "sound_effect": "sound_effect",
-    "sfx": "sound_effect",
-    "effect": "sound_effect",
-    "floating_text": "floating_text",
-    "free_text": "floating_text",
-    "text": "floating_text",
-    "unknown": "unknown",
-    "page_number": "unknown",
-}
+from app.utils.language_utils import normalize_source_lang
 
 _TARGET_FONT_STACKS = {
     "ja": '"Yu Gothic", "Hiragino Sans", "Microsoft YaHei", sans-serif',
     "zh": '"Microsoft YaHei", "PingFang SC", "Noto Sans CJK SC", sans-serif',
     "ko": '"Malgun Gothic", "Apple SD Gothic Neo", "Noto Sans KR", sans-serif',
 }
-
-
-def language_label(code: str | None) -> str:
-    if not code:
-        return "Unknown"
-    if str(code).strip().lower() in {"auto", "detect", "unknown", "und"}:
-        return "Auto-detect"
-    normalized = normalize_source_lang(code)
-    return SOURCE_LABELS.get(normalized, str(code))
-
-
-def normalize_region_type(
-    region_type: str | None,
-    *,
-    bubble_id: str | None = None,
-) -> str:
-    raw = str(region_type or "").strip().lower()
-    if raw in _REGION_TYPE_MAP:
-        return _REGION_TYPE_MAP[raw]
-    if bubble_id:
-        return "speech_bubble"
-    return "unknown"
-
-
-def reading_direction(orientation: str | None, source_language: str | None) -> str:
-    normalized = (orientation or "horizontal").lower()
-    if normalized == "vertical":
-        if normalize_source_lang(source_language or "") in {"ja", "zh"}:
-            return "right-to-left"
-        return "top-to-bottom"
-    if normalized == "rotated":
-        return "unknown"
-    return "left-to-right"
 
 
 def clamp_bbox(bbox: Iterable[float], width: int, height: int) -> list[int] | None:
@@ -261,7 +215,7 @@ def run_text_removal_job(
     bubbles = list(stored_bubbles or [])
     if options.get("protect_bubble_boundaries") and not bubbles:
         try:
-            detected, bubble_warnings = detect_bubbles(
+            detected, bubble_warnings = detect_bubbles_segmented(
                 image_bgr, normalized, speech_bubbles_only=False
             )
             bubbles = detected

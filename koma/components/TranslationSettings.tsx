@@ -47,7 +47,7 @@ export function TranslationSettings({ selectedCount, initialLang, error, onConfi
         <select
           value={lang}
           onChange={(e) => setLang(e.target.value as TargetLanguage)}
-          className="mt-1 w-full rounded-lg border border-koma-border bg-white px-2 py-1.5 text-[13px] text-koma-ink outline-none focus:border-koma-accent"
+          className="mt-1 w-full rounded-lg border border-koma-border bg-koma-sand-soft px-2 py-1.5 text-[13px] text-koma-ink outline-none focus:border-koma-accent"
         >
           {TARGET_LANGUAGES.map((l) => <option key={l.code} value={l.code}>{l.label}</option>)}
         </select>

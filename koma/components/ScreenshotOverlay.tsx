@@ -96,7 +96,7 @@ export function ScreenshotOverlay({ onConfirm, onCancel, mode = 'screenshot' }: 
       onPointerDown={onPointerDown}
     >
       <div className="pointer-events-none absolute inset-x-0 top-3 flex justify-center">
-        <div className="rounded-full bg-koma-ink/85 px-4 py-1.5 text-[12px] font-medium text-white shadow">
+        <div className="rounded-full bg-koma-sand-soft px-4 py-1.5 text-[12px] font-medium text-white shadow">
           {capturing
             ? 'Capturing…'
             : mode === 'mark'

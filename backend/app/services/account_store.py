@@ -82,10 +82,18 @@ def connect() -> sqlite3.Connection:
             progress INTEGER NOT NULL DEFAULT 0,
             error TEXT,
             regions_json TEXT,
+            diagnostics_json TEXT,
             result_path TEXT
         );
         """
     )
+    columns = {
+        row[1] for row in conn.execute("PRAGMA table_info(job_images)").fetchall()
+    }
+    if "diagnostics_json" not in columns:
+        # Existing databases created before per-image diagnostics existed.
+        conn.execute("ALTER TABLE job_images ADD COLUMN diagnostics_json TEXT")
+        conn.commit()
     return conn
 
 
@@ -303,6 +311,7 @@ def job_images(job_id: str) -> list[dict]:
     for r in rows:
         d = dict(r)
         d["regions"] = json.loads(d.pop("regions_json") or "null")
+        d["diagnostics"] = json.loads(d.pop("diagnostics_json") or "null")
         out.append(d)
     return out
 
@@ -321,6 +330,8 @@ def update_image(image_id: str, **fields) -> None:
         return
     if "regions" in fields:
         fields["regions_json"] = json.dumps(fields.pop("regions"))
+    if "diagnostics" in fields:
+        fields["diagnostics_json"] = json.dumps(fields.pop("diagnostics"))
     sets = ", ".join(f"{k}=?" for k in fields)
     with _lock:
         db().execute(f"UPDATE job_images SET {sets} WHERE id=?", (*fields.values(), image_id))

@@ -1,5 +1,8 @@
 import type { BackgroundResponse } from '~/types/messages';
 
+/**
+ * Interface for a rectangular region expressed in CSS pixels (viewport coords).
+ */
 export interface VisibleRect { x: number; y: number; width: number; height: number }
 
 /**
@@ -37,22 +40,30 @@ export async function captureVisibleRegion(rect: VisibleRect): Promise<Blob> {
 
 /** Crops the visible part of a page element (extraction fallback). */
 export async function captureVisibleCrop(el: HTMLElement): Promise<Blob> {
+  if (!el || !el.isConnected) throw new Error('Element not connected to DOM');
   const rect = el.getBoundingClientRect();
+  // Determine if any part of the element intersects the viewport.
   const visible = intersectViewport(rect);
-  if (!visible) throw new Error('Image is not visible on screen for screenshot capture. Scroll it into view and retry.');
+  if (!visible) {
+    // Element is entirely off-screen.  Return a flag so the caller can
+    // decide to scroll first, rather than immediately throwing.
+    return null as any;
+  }
   return captureVisibleRegion(visible);
 }
 
-function intersectViewport(r: DOMRect): VisibleRect | null {
+/** Returns the intersection of a DOM rect with the viewport, or null if no overlap. */
+export function intersectViewport(r: DOMRect): VisibleRect | null {
   const x = Math.max(0, r.x);
   const y = Math.max(0, r.y);
   const right = Math.min(window.innerWidth, r.right);
   const bottom = Math.min(window.innerHeight, r.bottom);
-  if (right - x < 8 || bottom - y < 8) return null;
+  if (right - x < 1 || bottom - y < 1) return null;
   return { x, y, width: right - x, height: bottom - y };
 }
 
-function loadImage(src: string): Promise<HTMLImageElement> {
+/** Loads a data URL as an HTMLImageElement. */
+export function loadImage(src: string): Promise<HTMLImageElement> {
   return new Promise((resolve, reject) => {
     const img = new Image();
     img.onload = () => resolve(img);

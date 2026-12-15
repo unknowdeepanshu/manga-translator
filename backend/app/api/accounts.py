@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import logging
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -37,6 +38,7 @@ from app import config
 from app.core import concurrency, security
 from app.services import account_store as store
 from app.services.image_intake import persist_image, read_upload_limited, validate_image_bytes
+from app.services.region_normalization import normalized_region_metadata
 from app.storage.local_storage import store as file_store
 
 logger = logging.getLogger(__name__)
@@ -225,6 +227,8 @@ def _job_view(job_id: str) -> dict:
             entry["result_url"] = f"/jobs/{job_id}/results/{im['id']}"
         if im.get("regions"):
             entry["regions"] = im["regions"]
+        if im.get("diagnostics"):
+            entry["diagnostics"] = im["diagnostics"]
         images.append(entry)
     return {
         "job_id": job_id,
@@ -370,32 +374,44 @@ def result_file(job_id: str, image_id: str, user: dict = Depends(current_user)):
     return FileResponse(im["result_path"], media_type="image/png")
 
 
-def _build_regions(backend_image_id: str) -> list[dict[str, Any]]:
+def _build_regions(
+    backend_image_id: str, *, source_lang: str | None = None
+) -> list[dict[str, Any]]:
+    """Build the extension-facing region list from stored OCR + translation.
+
+    Every field the OCR/bubble stages produced is preserved (polygon, bbox,
+    confidence, language, type, bubble, orientation, reading direction,
+    enabled, warnings) in the original-image coordinate space.  The legacy
+    keys (id/text/original_text/x/y/width/height/font_size) remain first-class
+    so existing extension builds keep working; new keys are additive.
+    """
+
     ocr = file_store.load_json(backend_image_id, "ocr.json") or {}
     translation = file_store.load_json(backend_image_id, "translation.json") or {}
-    translated = {
-        line.get("region_id"): line.get("translated_text") or ""
-        for line in translation.get("lines") or []
-    }
+    translated: dict[str, str] = {}
+    for line in translation.get("lines") or []:
+        region_id = line.get("region_id")
+        if region_id is not None:
+            translated[str(region_id)] = line.get("translated_text") or ""
+    source_code = ocr.get("language") or source_lang or "auto"
+
     regions: list[dict[str, Any]] = []
-    for region in ocr.get("regions") or []:
-        if not region.get("enabled", True):
-            continue
-        bbox = region.get("bbox") or [0, 0, 0, 0]
-        if len(bbox) != 4:
-            continue
-        regions.append(
-            {
-                "id": str(region.get("region_id") or f"region-{len(regions)}"),
-                "text": translated.get(region.get("region_id"), region.get("text") or ""),
-                "original_text": region.get("text") or "",
-                "x": bbox[0],
-                "y": bbox[1],
-                "width": bbox[2],
-                "height": bbox[3],
-                "font_size": 14,
-            }
+    for index, region in enumerate(ocr.get("regions") or []):
+        region_id = region.get("region_id")
+        candidate = dict(region)
+        # ``translated_text`` is intentionally None when translation never ran
+        # for this region, so the helper falls back to the original text.
+        candidate["translated_text"] = (
+            translated.get(str(region_id)) if region_id is not None else None
         )
+        metadata = normalized_region_metadata(
+            candidate, source_language=source_code
+        )
+        if metadata is None:
+            continue
+        if metadata.get("id") in (None, "", "region"):
+            metadata["id"] = str(region_id or f"region-{index}")
+        regions.append(metadata)
     return regions
 
 
@@ -415,7 +431,132 @@ def _result_path_for(backend_image_id: str) -> Path | None:
         return None
 
 
+_STAGE_NAMES = (
+    "preprocess",
+    "detection",
+    "ocr",
+    "bubbles",
+    "panels",
+    "translation",
+    "text_removal",
+    "render",
+)
+# A job image is only a success when these stages ran.  Bubble/panel/removal
+# warnings are reported as partial diagnostics but do not invalidate an image
+# whose OCR, translation and render all completed.
+_CRITICAL_JOB_STAGES = ("ocr", "translation", "render")
+
+
+def _detection_status(stage: dict[str, Any] | None, count: int) -> str:
+    if not stage:
+        return "not_run"
+    status = stage.get("status")
+    if status == "error":
+        return "failed"
+    if status in (None, "skipped"):
+        return "not_run"
+    if count > 0:
+        return "detected"
+    return "zero_detections"
+
+
+def _build_diagnostics(
+    backend_image_id: str, result: dict[str, Any] | None
+) -> dict[str, Any]:
+    """Complete per-image stage report, distinguishing every non-success case.
+
+    A stage is reported as ``not_run`` (skipped/absent), ``failed`` (error),
+    ``zero_detections`` (ran, found nothing) or ``detected``.  This is what
+    stops an empty OCR page from looking the same as a failed OCR stage.
+    """
+
+    stages = (result or {}).get("stages") or {}
+    ocr = file_store.load_json(backend_image_id, "ocr.json") or {}
+    bubbles = file_store.load_json(backend_image_id, "bubbles.json") or {}
+    translation = file_store.load_json(backend_image_id, "translation.json") or {}
+    removal = file_store.load_json(backend_image_id, "text_removal.json") or {}
+    render = file_store.load_json(backend_image_id, "render.json") or {}
+
+    ocr_regions = ocr.get("regions") or []
+    bubble_list = bubbles.get("bubbles") or []
+    lines = translation.get("lines") or []
+    errors = [
+        {"stage": name, "error": str((stages.get(name) or {}).get("error"))}
+        for name in _STAGE_NAMES
+        if (stages.get(name) or {}).get("status") == "error"
+    ]
+    partial = any(item["stage"] in {"bubbles", "panels", "text_removal"} for item in errors)
+    warnings: list[str] = []
+    for source in (ocr, bubbles, translation, removal, render):
+        for warning in source.get("warnings") or []:
+            if warning not in warnings:
+                warnings.append(str(warning))
+
+    stage_status = {
+        name: (stages.get(name) or {}).get("status") or "not_run"
+        for name in _STAGE_NAMES
+    }
+    return {
+        "image_id": backend_image_id,
+        "coordinate_space": "original",
+        "image_size": {
+            "width": ocr.get("image_width"),
+            "height": ocr.get("image_height"),
+        },
+        "segmentation": ocr.get("segmentation"),
+        "statuses": {
+            "ocr": _detection_status(stages.get("ocr"), len(ocr_regions)),
+            "bubbles": _detection_status(stages.get("bubbles"), len(bubble_list)),
+            "translation": _detection_status(stages.get("translation"), len(lines)),
+            "text_removal": stage_status.get("text_removal"),
+            "render": stage_status.get("render"),
+        },
+        "stage_status": stage_status,
+        "ocr": {
+            "region_count": len(ocr_regions),
+            "enabled_region_count": sum(
+                1 for region in ocr_regions if region.get("enabled", True)
+            ),
+            "low_confidence_count": ocr.get("low_confidence_count"),
+            "engine": ocr.get("engine"),
+            "language": ocr.get("language"),
+        },
+        "bubbles": {
+            "bubble_count": len(bubble_list),
+            "matched_region_count": len(bubbles.get("matched_regions") or []),
+            "speech_bubbles_only": bubbles.get("speech_bubbles_only"),
+            "segmentation": (bubbles.get("diagnostics") or {}).get("segmentation"),
+        },
+        "translation": {
+            "line_count": len(lines),
+            "provider": translation.get("provider"),
+        },
+        "text_removal": {
+            "status": stage_status.get("text_removal"),
+            "mask_pixels": removal.get("mask_pixels"),
+            "region_count": removal.get("region_count"),
+            "method": removal.get("method"),
+            "restoration_status": removal.get("restoration_status"),
+        },
+        "render": {
+            "overflow_count": render.get("overflow_count"),
+            "final_url": render.get("final_url"),
+        },
+        "errors": errors,
+        "partial": partial,
+        "warnings": warnings,
+    }
+
+
 def _run_job(job_id: str) -> None:
+    """Run every image of a job with bounded concurrency.
+
+    Each image is fully isolated: one failure never stops the others, the
+    upload order is preserved (Koma polls images positionally), and credits
+    for unfinished images are refunded exactly once at the end.  The shared
+    pipeline is still ``app.api.processing.process`` — no second pipeline.
+    """
+
     # Import here to keep the pipeline import graph identical to /process.
     from app.api.processing import process
 
@@ -423,46 +564,100 @@ def _run_job(job_id: str) -> None:
     if not job:
         return
     store.update_job(job_id, status="processing")
-    any_failed = False
-    source_lang = None
-    for im in store.job_images(job_id):
+    images = store.job_images(job_id)
+    outcomes: dict[str, dict[str, Any]] = {}
+
+    def run_image(im: dict[str, Any]) -> dict[str, Any]:
+        backend_image_id = im.get("backend_image_id")
         if job_id in _cancelled:
             store.update_image(im["id"], status="failed", error="Cancelled")
-            any_failed = True
-            continue
-        backend_image_id = im.get("backend_image_id")
-        store.update_image(im["id"], status="preprocessing", progress=5)
+            return {"status": "failed", "source": None, "partial": False}
         try:
             if not backend_image_id:
                 raise RuntimeError("Image was not persisted")
+            store.update_image(im["id"], status="preprocessing", progress=5)
             store.update_image(im["id"], status="ocr", progress=25)
             result = process(
-                {"image_id": backend_image_id, "target_lang": job["target_lang"], "source_lang": "auto"}
+                {
+                    "image_id": backend_image_id,
+                    "target_lang": job["target_lang"],
+                    "source_lang": "auto",
+                }
             )
+            if job_id in _cancelled:
+                store.update_image(im["id"], status="failed", error="Cancelled")
+                return {"status": "failed", "source": None, "partial": False}
             store.update_image(im["id"], status="rendering", progress=85)
-            detection = (result.get("stages", {}).get("language_detection", {}) or {}).get("data") or {}
-            source_lang = detection.get("language") or source_lang
+            stages = (result or {}).get("stages") or {}
+            critical_errors = [
+                f"{name}: {(stages.get(name) or {}).get('error')}"
+                for name in _CRITICAL_JOB_STAGES
+                if (stages.get(name) or {}).get("status") == "error"
+            ]
+            if critical_errors:
+                raise RuntimeError("; ".join(critical_errors))
+            detection = (
+                (stages.get("language_detection") or {}).get("data") or {}
+            )
+            source = detection.get("language")
             result_path = _result_path_for(backend_image_id)
             if result_path is None:
                 raise RuntimeError("Pipeline produced no output image")
+            diagnostics = _build_diagnostics(backend_image_id, result)
             store.update_image(
                 im["id"],
                 status="done",
                 progress=100,
                 result_path=str(result_path),
                 regions=_build_regions(backend_image_id),
+                diagnostics=diagnostics,
             )
+            return {
+                "status": "done",
+                "source": source,
+                "partial": bool(diagnostics.get("partial")),
+            }
         except Exception as exc:  # noqa: BLE001 - per-image failure; others continue
-            any_failed = True
-            logger.exception("Job image failed", extra={"job_id": job_id, "image_id": im["id"]})
+            logger.exception(
+                "Job image failed", extra={"job_id": job_id, "image_id": im["id"]}
+            )
             store.update_image(im["id"], status="failed", progress=0, error=str(exc))
+            return {"status": "failed", "source": None, "partial": False}
+
+    workers = max(1, min(config.JOB_IMAGE_CONCURRENCY, len(images) or 1))
+    if workers == 1 or len(images) <= 1:
+        for im in images:
+            outcomes[im["id"]] = run_image(im)
+    else:
+        with ThreadPoolExecutor(
+            max_workers=workers, thread_name_prefix=f"job-{job_id}"
+        ) as pool:
+            futures = [pool.submit(run_image, im) for im in images]
+            for im, future in zip(images, futures):
+                outcomes[im["id"]] = future.result()
+
     if job_id in _cancelled:
         store.update_job(job_id, status="cancelled", finished_at=store.now())
         store.refund_unfinished(job_id)
         return
+
+    any_failed = any(
+        outcome["status"] == "failed" for outcome in outcomes.values()
+    )
+    any_partial = any(outcome["partial"] for outcome in outcomes.values())
+    source_lang = next(
+        (
+            outcomes[im["id"]]["source"]
+            for im in images
+            if outcomes.get(im["id"], {}).get("source")
+        ),
+        None,
+    )
     store.update_job(
         job_id,
-        status="completed_with_errors" if any_failed else "completed",
+        status=(
+            "completed_with_errors" if (any_failed or any_partial) else "completed"
+        ),
         source_lang=source_lang,
         finished_at=store.now(),
     )

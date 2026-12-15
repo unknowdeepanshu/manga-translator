@@ -11,7 +11,6 @@ interface Props {
   onDownload: (id: string) => void;
   onToggleDisplay: (id: string, original: boolean) => void;
   onEditRegions: (id: string) => void;
-  /** Manual fallback: mark a missed region and send only that crop. */
   onMarkRegion: (id: string) => void;
   onView: (id: string) => void;
   editingRegions: boolean;
@@ -22,17 +21,16 @@ export function ImagePreview(p: Props) {
   const [imgError, setImgError] = useState(false);
   const failed = c.status === 'failed' || c.status === 'extract-error';
   const done = c.status === 'done' && c.translatedUrl;
+  // Use translatedUrl when available (same source as download), otherwise fall back to original source
   const previewSrc = c.kind === 'canvas'
     ? ''
-    : done && !c.showingOriginal
-      ? c.translatedUrl!
+    : done && !!c.translatedUrl
+      ? c.translatedUrl
       : c.src;
 
   return (
     <div
-      className={`group relative overflow-hidden rounded-xl border bg-white transition-all ${
-        c.selected ? 'border-koma-accent ring-1 ring-koma-accent' : 'border-koma-border opacity-55'
-      }`}
+      className={`group relative overflow-hidden rounded-xl border bg-koma-sand-soft transition-all ${c.selected ? 'border-koma-accent ring-1 ring-koma-accent' : 'border-koma-border opacity-55'}`}
     >
       <button
         type="button"
@@ -41,26 +39,34 @@ export function ImagePreview(p: Props) {
         onClick={() => p.onToggle(c.id)}
         className="block w-full cursor-pointer"
       >
-        <span className="flex aspect-[4/3] w-full items-center justify-center overflow-hidden bg-koma-sand-soft">
+        <span
+          className="relative flex w-full items-center justify-center overflow-hidden bg-koma-sand-soft min-h-[160px]"
+        >
           {previewSrc && !imgError ? (
             <img
               src={previewSrc}
               alt=""
               loading="lazy"
               onError={() => setImgError(true)}
-              className="h-full w-full object-contain"
+              className="max-w-full max-h-full h-full w-full object-contain"
               draggable={false}
             />
           ) : (
-            <span className="px-2 text-center text-[11px] text-koma-muted">
-              {c.kind === 'canvas' ? 'Canvas image' : c.kind === 'screenshot' ? 'Screenshot' : 'Preview unavailable'}
+            <span className="absolute inset-0 flex items-center justify-center text-[11px] text-koma-muted">
+              {c.kind === 'canvas'
+                ? 'Canvas image'
+                : c.kind === 'screenshot'
+                  ? 'Screenshot'
+                  : !previewSrc
+                    ? 'No source'
+                    : imgError
+                      ? 'Preview failed'
+                      : 'Preview unavailable'}
             </span>
           )}
         </span>
         <span
-          className={`absolute left-1.5 top-1.5 flex h-5 w-5 items-center justify-center rounded-md shadow-sm ${
-            c.selected ? 'bg-koma-accent' : 'bg-white/90 ring-1 ring-koma-border'
-          }`}
+          className={`absolute left-1.5 top-1.5 flex h-5 w-5 items-center justify-center rounded-md shadow-sm ${c.selected ? 'bg-koma-accent' : 'bg-koma-sand-soft/90 ring-1 ring-koma-border'}`}
           aria-hidden="true"
         >
           {c.selected && <CheckMark />}
@@ -134,9 +140,7 @@ export function ImagePreview(p: Props) {
               <button
                 type="button"
                 onClick={() => p.onEditRegions(c.id)}
-                className={`rounded px-1.5 py-0.5 text-[10px] font-medium cursor-pointer ${
-                  p.editingRegions ? 'bg-koma-accent text-white' : 'text-koma-ink hover:bg-koma-sand-soft'
-                }`}
+                className={`rounded px-1.5 py-0.5 text-[10px] font-medium cursor-pointer ${p.editingRegions ? 'bg-koma-accent text-white' : 'text-koma-ink hover:bg-koma-sand-soft'}`}
               >
                 Edit text
               </button>

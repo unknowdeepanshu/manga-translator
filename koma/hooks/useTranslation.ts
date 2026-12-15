@@ -260,7 +260,29 @@ export function useTranslation() {
           continue;
         }
         try {
-          const regions = im.regions ?? [];
+          // Backend regions may come back without translated_text if translation
+          // didn't run or failed. Ensure we always have an array and later patch
+          // the text content from the translation store if needed.
+          const rawRegions = im.regions ?? [];
+          const regions: Array<any> = rawRegions.map((r: any) => ({
+            id: r.id,
+            text: r.text || r.translated_text || '',
+            originalText: r.original_text ?? (r.text || ''),
+            x: r.x ?? r.x ?? 0,
+            y: r.y ?? r.y ?? 0,
+            width: r.width ?? 0,
+            height: r.height ?? 0,
+            fontSize: r.font_size ?? r.fontSize ?? 14,
+            fontFamily: r.font_family ?? r.fontFamily ?? undefined,
+            regionType: r.region_type,
+            direction: r.orientation === 'vertical' ? 'vertical' : 'horizontal',
+            enabled: r.enabled ?? true,
+            bubble_id: r.bubble_id,
+            bbox: r.bbox,
+            polygon: r.polygon,
+            // Preserve any other fields the backend may have added.
+            ...r,
+          }));
           let translatedUrl: string | undefined;
           if (im.resultUrl) {
             const cleaned = await translationApi.fetchResultBlob(im.resultUrl);

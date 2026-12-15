@@ -21,10 +21,13 @@ from typing import Any, Callable, Sequence
 import numpy as np
 
 from app import config
+from app.services.bubble_detector import detect_bubbles
 from app.services.image_segments import (
     ImageSegment,
+    merge_segment_bubbles,
     merge_segment_regions,
     plan_vertical_segments,
+    regions_intersecting_segment,
     segment_slice,
     segmentation_metadata,
 )
@@ -285,3 +288,126 @@ def detect_image_segmented(
         merge_report=merge_report,
         warnings=warnings,
     )
+
+
+def detect_bubbles_segmented(
+    image_bgr: np.ndarray,
+    text_regions: list[Region] | None = None,
+    *,
+    speech_bubbles_only: bool = False,
+    panels: list[list[int]] | None = None,
+    diagnostics: dict[str, Any] | None = None,
+    max_side: int | None = None,
+    overlap: int | None = None,
+    detector: Callable[..., tuple[list[Region], list[str]]] | None = None,
+    debug_callback: Callable[[str, np.ndarray], None] | None = None,
+) -> tuple[list[Region], list[str]]:
+    """Detect bubbles on tall pages by tiling, then merge in page coordinates.
+
+    The whole point is scale: bubble geometry thresholds are relative to the
+    page area, so a 900x20000 webtoon would reject normal-sized balloons on the
+    full page.  Each overlapping segment is passed to the *existing*
+    :func:`app.services.bubble_detector.detect_bubbles`; results are offset and
+    de-duplicated by :func:`merge_segment_bubbles`.  Nothing downstream changes
+    because every bubble is returned in original-page coordinates.
+    """
+
+    detector = detector or detect_bubbles
+
+    def call_detector(
+        image: np.ndarray,
+        regions: list[Region] | None,
+        local_diagnostics: dict[str, Any] | None = None,
+        panel_hint: list[list[int]] | None = None,
+        debug: Callable[[str, np.ndarray], None] | None = None,
+    ) -> tuple[list[Region], list[str]]:
+        # The default engine understands the full options; an injected
+        # detector (tests, alternate engine) keeps the historical two-argument
+        # contract used by /ocr.
+        if detector is detect_bubbles:
+            return detect_bubbles(
+                image,
+                regions,
+                diagnostics=local_diagnostics,
+                debug_callback=debug,
+                speech_bubbles_only=speech_bubbles_only,
+                panels=panel_hint,
+            )
+        return detector(image, regions)
+
+    segments, warnings = plan_image_segments(
+        image_bgr, max_side=max_side, overlap=overlap
+    )
+    height, width = image_bgr.shape[:2]
+    if len(segments) == 1:
+        bubbles, segment_warnings = call_detector(
+            image_bgr, text_regions, diagnostics, panels, debug_callback
+        )
+        warnings.extend(segment_warnings)
+        if diagnostics is not None:
+            diagnostics["segmentation"] = _merge_metadata(
+                segments,
+                width=width,
+                height=height,
+                merge_report={
+                    "segment_count": 1,
+                    "source_bubble_count": len(bubbles),
+                    "merged_bubble_count": len(bubbles),
+                    "duplicates_removed": 0,
+                    "stitched_bubbles": 0,
+                },
+                warnings=warnings,
+            )
+        return bubbles, list(dict.fromkeys(warnings))
+
+    per_segment_bubbles: list[list[Region]] = []
+    segment_diagnostics: list[dict[str, Any]] = []
+    for segment in segments:
+        crop = segment_slice(image_bgr, segment)
+        local_regions = regions_intersecting_segment(text_regions or [], segment)
+        local_diagnostics: dict[str, Any] = {}
+        segment_bubbles, segment_warnings = call_detector(
+            crop, local_regions, local_diagnostics
+        )
+        per_segment_bubbles.append(segment_bubbles)
+        segment_diagnostics.append(
+            {
+                "index": segment.index,
+                "y": segment.y,
+                "height": segment.height,
+                "bubble_count": len(segment_bubbles),
+                "final_bubble_count": local_diagnostics.get("final_bubble_count"),
+            }
+        )
+        warnings.extend(segment_warnings)
+
+    merged, report = merge_segment_bubbles(
+        per_segment_bubbles,
+        segments,
+        image_width=width,
+        image_height=height,
+        overlap=overlap,
+    )
+    if not merged and any(per_segment_bubbles):
+        raise SegmentationError(
+            "Segment bubble detection produced shapes that could not be merged "
+            "into page coordinates."
+        )
+    if diagnostics is not None:
+        diagnostics["segmentation"] = _merge_metadata(
+            segments,
+            width=width,
+            height=height,
+            merge_report=report,
+            warnings=warnings,
+        )
+        diagnostics["segment_diagnostics"] = segment_diagnostics
+    logger.info(
+        "Bubble segmentation on %sx%s page: %s segments, %s raw -> %s bubbles",
+        width,
+        height,
+        len(segments),
+        report.get("source_bubble_count"),
+        len(merged),
+    )
+    return merged, list(dict.fromkeys(warnings))

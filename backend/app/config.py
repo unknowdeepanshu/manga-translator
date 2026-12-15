@@ -52,13 +52,17 @@ MAX_PROCESSING_SIDE = max(256, _env_int("MAX_PROCESSING_SIDE", 4000))
 # Overlap is measured in original pixels.  It gives the OCR/bubble stages a
 # second, complete view of dialogue that crosses a cut.  It is clamped to half
 # a segment so a plan is always possible.
-IMAGE_SEGMENT_OVERLAP = max(0, _env_int("IMAGE_SEGMENT_OVERLAP", 400))
+IMAGE_SEGMENT_OVERLAP = max(0, _env_int("IMAGE_SEGMENT_OVERLAP", 256))
 IMAGE_SEGMENT_ENABLED = _env_bool("IMAGE_SEGMENT_ENABLED", True)
 # OCR inference is serialised by the Paddle engine, so the default is 1 to
 # avoid holding several large segment buffers in memory.  Increase only when
 # the engine/device can actually run segments in parallel.
 IMAGE_SEGMENT_CONCURRENCY = max(1, _env_int("IMAGE_SEGMENT_CONCURRENCY", 1))
-TRANSLATE_PROVIDER = os.getenv("TRANSLATE_PROVIDER", "mock")
+# How many images of one translation job run at the same time.  Bounded so a
+# 30+ image batch cannot exhaust memory; each image still runs the exact same
+# pipeline (/process), failures are isolated per image and refunded.
+JOB_IMAGE_CONCURRENCY = max(1, _env_int("JOB_IMAGE_CONCURRENCY", 2))
+TRANSLATE_PROVIDER = os.getenv("TRANSLATE_PROVIDER", "groq")
 LIBRETRANSLATE_URL = os.getenv("LIBRETRANSLATE_URL", "").rstrip("/")
 LIBRETRANSLATE_API_KEY = os.getenv("LIBRETRANSLATE_API_KEY", "")
 OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "")

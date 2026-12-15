@@ -64,8 +64,8 @@ def test_plan_keeps_small_pages_whole_and_can_be_disabled():
 
 def test_segment_slice_matches_plan_coordinates():
     image = np.zeros((8000, 900, 3), dtype=np.uint8)
-    image[2533:2560] = 255
     segments = plan_vertical_segments(900, 8000)
+    image[segments[1].y : segments[1].y + 27] = 255
 
     crop = segment_slice(image, segments[1])
     assert crop.shape[:2] == (segments[1].height, 900)
@@ -107,7 +107,7 @@ def test_merge_stitches_text_block_clipped_by_both_segments():
     assert len(merged) == 1
     assert report["stitched_regions"] == 1
     assert merged[0]["segmentation_stitched"] is True
-    assert merged[0]["bbox"] == [300, 2400, 200, 800]
+    assert merged[0]["bbox"] == [300, 2400, 200, (segments[1].y + 667) - 2400]
     assert merged[0]["text"] == "first second"
 
 
@@ -134,7 +134,7 @@ def test_merge_prefers_complete_geometry_over_a_clipped_copy():
     )
 
     assert len(merged) == 1
-    assert merged[0]["bbox"] == [120, 2700, 160, 234]
+    assert merged[0]["bbox"] == [120, segments[1].y + 167, 160, 234]
     assert merged[0]["text"] == "complete"
 
 
@@ -184,7 +184,7 @@ def test_merge_bubbles_dedupes_overlap_and_renumbers():
 
     assert len(merged) == 1
     assert merged[0]["bubble_id"] == "bub_000"
-    assert merged[0]["bbox"] == [200, 2600, 300, 260]
+    assert merged[0]["bbox"] == [200, 2600, 300, (segments[1].y + 67 + 260) - 2600]
     assert report["duplicates_removed"] == 1
 
 

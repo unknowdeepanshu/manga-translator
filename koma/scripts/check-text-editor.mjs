@@ -77,17 +77,28 @@ const panel = readFileSync(join(root, 'components/ImageSelectionPanel.tsx'), 'ut
 assert.ok(panel.includes('aria-label="Toggle Text Editor"'), 'left workspace must expose the Text Editor toggle');
 assert.ok(panel.includes('p.hasTranslated && ('), 'toggle button must be gated on translated results');
 
-// --- Screenshot-only capture: no URL-fetch/canvas extraction pipelines remain
+// --- Two-stage acquisition: primary extraction first, screenshot fallback only on failure
 const extractor = readFileSync(join(root, 'services/image-extractor.ts'), 'utf8');
-assert.ok(!extractor.includes('fetchViaBackground'), 'extraction must not fetch image URLs');
-assert.ok(!extractor.includes('koma:fetch-image'), 'extraction must not use service-worker fetching');
+assert.ok(extractor.includes('fetchViaBackground'), 'primary extraction must use the existing background fetch');
 assert.ok(!extractor.includes('canvasToBlob'), 'extraction must not read page canvas pixels');
-assert.ok(extractor.includes('captureVisibleTab') || extractor.includes('captureVisibleRegion'), 'capture must go through captureVisibleTab');
+assert.ok(extractor.includes('captureVisibleRegion'), 'screenshot fallback must go through captureVisibleTab');
 assert.ok(extractor.includes('CAPTURE_VISIBILITY_EVENT'), 'Koma UI must hide itself during capture');
+assert.ok(extractor.includes('validateExtractedBlob'), 'primary results must be decode-validated');
+assert.ok(
+  extractor.indexOf('fetchViaBackground(url)') < extractor.indexOf('screenshotWithScroll(candidate, signal)'),
+  'primary extraction must be attempted before screenshot fallback',
+);
+assert.ok(extractor.includes("method: 'primary'") && extractor.includes("method: 'screenshot'"), 'acquisition method must be recorded per stage');
 
 const background = readFileSync(join(root, 'entrypoints/background.ts'), 'utf8');
-assert.ok(!background.includes('koma:fetch-image'), 'background must not fetch website image URLs');
+assert.ok(background.includes('koma:fetch-image'), 'background must keep the primary fetch handler');
 assert.ok(background.includes('captureVisibleTab'), 'background must capture via captureVisibleTab');
+
+// --- Manual screenshot recovery exists and reuses the stitcher
+const manual = readFileSync(join(root, 'components/ManualCapture.tsx'), 'utf8');
+assert.ok(manual.includes('stitchScreenshotSlices'), 'manual recovery must stitch via the shared stitcher');
+assert.ok(manual.includes('captureVisibleRegion'), 'manual recovery must capture via captureVisibleTab');
+assert.ok(manual.includes('resolveCandidateElementForCapture'), 'manual recovery must re-identify the element by identity');
 
 // --- Replacement layer: layout-preserving hide, original never source-swapped
 assert.ok(display.includes('data-koma-replacement'), 'cleaned image must render in a replacement layer');

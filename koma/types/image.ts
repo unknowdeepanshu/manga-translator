@@ -26,6 +26,9 @@ export interface DetectedImage {
   /** Object URL of the screenshot-captured image (stitched), shown as the
    *  capture preview before translation. Revoked when replaced. */
   capturedUrl?: string;
+  /** How the image bytes were acquired: primary extraction, automatic
+   *  screenshot fallback, or manual screenshot recovery. */
+  acquisitionMethod?: 'primary' | 'screenshot' | 'manual-screenshot';
   /** Dimensions/MIME of the actually extracted bytes (may differ from the
    *  displayed/natural size for screenshot captures). Set on extraction. */
   extractedWidth?: number;

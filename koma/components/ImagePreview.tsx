@@ -31,6 +31,8 @@ interface Props {
   selectedRegionId?: string;
   onSelectRegion?: (candidateId: string, regionId: string) => void;
   onMoveRegion?: (candidateId: string, regionId: string, offsetX: number, offsetY: number) => void;
+  /** Manual screenshot recovery for failed captures. */
+  onManualCapture?: (id: string) => void;
 }
 
 interface ThumbDrag {
@@ -226,6 +228,16 @@ export function ImagePreview(p: Props) {
           >
             Retry
           </button>
+          {c.status === 'extract-error' && p.onManualCapture && (
+            <button
+              type="button"
+              onClick={() => p.onManualCapture?.(c.id)}
+              className="ml-1 rounded bg-koma-sand px-2 py-0.5 font-medium text-koma-ink hover:bg-koma-border cursor-pointer"
+              title="Capture this image manually, section by section"
+            >
+              Manual capture
+            </button>
+          )}
         </div>
       )}
 

@@ -103,7 +103,10 @@ export function useTranslation() {
         translationStore.set({
           busy: false,
           step: 'images',
-          error: 'None of the selected images could be extracted. Use Retry on a preview, then try again.',
+          // Show the real reason from the first failed image, not just a generic line.
+          error: `None of the selected images could be extracted. ${
+            selected.map((c) => imageStore.get(c.id)?.error).find(Boolean) ?? 'Use Retry on a preview, then try again.'
+          }`,
         });
         return;
       }
@@ -185,6 +188,7 @@ export function useTranslation() {
             extracted.push(c);
           } catch (e) {
             if (!cancelledRef.current) {
+              console.error('[koma] extraction failed', c.id, e);
               imageStore.patch(c.id, { status: 'extract-error', error: msg(e), progressLabel: undefined });
             }
           }

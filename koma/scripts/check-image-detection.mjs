@@ -180,6 +180,8 @@ const extractorRequire = (id) => {
     return loadTs("services/screenshot-capture.ts", extractorRequire);
   if (id === "~/utils/image-validation")
     return loadTs("utils/image-validation.ts", extractorRequire);
+  if (id === "~/utils/capture-coverage")
+    return loadTs("utils/capture-coverage.ts", extractorRequire);
   return require(id);
 };
 const { identityMatches } = loadTs("services/image-extractor.ts", extractorRequire);

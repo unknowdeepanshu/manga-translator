@@ -26,6 +26,7 @@ import {
   type MoveRegionEventDetail,
 } from '~/services/translated-display';
 import { ScreenshotOverlay } from './ScreenshotOverlay';
+import { ManualCapture } from './ManualCapture';
 import type { RegionEdit } from './TextEditor';
 
 const POS_KEY = 'koma:launcher-pos';
@@ -68,6 +69,7 @@ function KomaActive() {
   const [launcherPos, setLauncherPos] = useState<Pos | null>(null);
   const [panelOffset, setPanelOffset] = useState<Pos>({ x: -(PANEL_W + 10), y: 0 });
   const [viewingCandidateId, setViewingCandidateId] = useState<string | undefined>(undefined);
+  const [manualCandidateId, setManualCandidateId] = useState<string | undefined>(undefined);
   const [screenshotMode, setScreenshotMode] = useState(false);
   // True while a screenshot capture runs: panel/launcher hide so Koma's own
   // UI can never appear inside a captured image; `open` state is untouched.
@@ -335,6 +337,24 @@ function KomaActive() {
     applyRegionEdit(candidateId, regionId, { resizedWidth: width, resizedHeight: height });
   }, [applyRegionEdit]);
 
+  /** Manual screenshot recovery finished: store the stitched blob and enter
+   *  the normal translation workflow (extraction short-circuits on blob). */
+  const handleManualCaptured = useCallback((candidateId: string, blob: Blob) => {
+    const previous = imageStore.get(candidateId)?.capturedUrl;
+    const capturedUrl = URL.createObjectURL(blob);
+    if (previous && previous.startsWith('blob:')) URL.revokeObjectURL(previous);
+    imageStore.patch(candidateId, {
+      blob,
+      capturedUrl,
+      acquisitionMethod: 'manual-screenshot',
+      status: 'idle',
+      error: undefined,
+      progressLabel: undefined,
+    });
+    setManualCandidateId(undefined);
+    void retryCandidates([candidateId]);
+  }, [retryCandidates]);
+
   const resetOneRegion = useCallback((candidateId: string, regionId: string) => {
     const defaults = editorStore.getDefaults(candidateId, regionId);
     if (!defaults) return;
@@ -445,6 +465,13 @@ function KomaActive() {
           onCancel={cancelScreenshot}
         />
       )}
+      {manualCandidateId && (
+        <ManualCapture
+          candidateId={manualCandidateId}
+          onClose={() => setManualCandidateId(undefined)}
+          onCaptured={handleManualCaptured}
+        />
+      )}
       <ImageSelectionPanel
         open={open && !captureHidden}
         pos={launcherPos ? { x: launcherPos.x + panelOffset.x, y: launcherPos.y + panelOffset.y } : null}
@@ -484,6 +511,7 @@ function KomaActive() {
         onSelectRegion={selectRegion}
         onMoveRegion={handleMoveRegion}
         onResizeRegion={handleResizeRegion}
+        onManualCapture={(id) => setManualCandidateId(id)}
         onMarkRegion={openMarkRegion}
         onView={handleView}
         onCloseView={handleCloseView}

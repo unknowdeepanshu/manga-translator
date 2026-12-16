@@ -1,18 +1,22 @@
 import type { BackgroundRequest, BackgroundResponse } from '~/types/messages';
 import { getApiBase } from '~/services/api-config';
+import { readBlobLimited } from '~/utils/limited-blob';
+
+const MAX_BYTES = 25 * 1024 * 1024;
 
 /**
  * Background service worker. Kept deliberately small:
- * - visible-tab screenshot capture (`chrome.tabs.captureVisibleTab`) — the
- *   ONLY image-capture mechanism; the full screenshot stays inside the
- *   extension and the content script crops it before any upload.
+ * - primary image extraction fetch (`koma:fetch-image`, host_permissions)
+ *   — the pre-existing Stage 1 mechanism; screenshot capture is Stage 2.
+ * - visible-tab screenshot capture (`chrome.tabs.captureVisibleTab`); the
+ *   full screenshot stays inside the extension and the content script
+ *   crops it before any upload.
  * - backend API requests proxied from the in-page panel: content-script
  *   fetches carry the PAGE origin (rejected by the backend's CORS policy),
  *   while service-worker fetches carry the chrome-extension:// origin the
  *   backend allows — so panel/translation calls are relayed through here.
  * - downloads
- * It never sees translation/auth secrets beyond the caller's bearer token,
- * and it never fetches website image URLs.
+ * It never sees translation/auth secrets beyond the caller's bearer token.
  */
 export default defineBackground(() => {
   chrome.runtime.onMessage.addListener((req: BackgroundRequest, sender, sendResponse) => {
@@ -25,6 +29,10 @@ export default defineBackground(() => {
 
 async function handle(req: BackgroundRequest, senderTabId?: number): Promise<BackgroundResponse> {
   switch (req.type) {
+    case 'koma:fetch-image': {
+      const blob = await fetchImageBlob(req.url);
+      return { ok: true, dataUrl: await blobToDataUrl(blob) };
+    }
     case 'koma:capture-visible': {
       const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
       if (!tab?.id) throw new Error('No active tab to capture.');
@@ -85,6 +93,25 @@ function base64ToBytes(b64: string): ArrayBuffer {
   const bytes = new Uint8Array(new ArrayBuffer(binary.length));
   for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
   return bytes.buffer;
+}
+
+async function fetchImageBlob(url: string): Promise<Blob> {
+  // Stage 1 (primary extraction): exactly one request per extraction (no
+  // credential-mode retry against the site). `include` lets same-site
+  // chapter images load as the browser would; host_permissions make the
+  // response readable. Failures (HTTP errors, non-image bodies, oversize)
+  // propagate so the caller can fall back to screenshot capture — access
+  // controls are never bypassed or spoofed, and no other method follows.
+  const res = await fetch(url, { credentials: 'include', referrerPolicy: 'no-referrer' });
+  if (!res.ok) throw new Error(`HTTP ${res.status} fetching image`);
+  const len = Number(res.headers.get('content-length') ?? 0);
+  if (len > MAX_BYTES) throw new Error('Image exceeds 25 MB limit.');
+  // Content-Length is often absent (chunked/gzip): enforce the same cap
+  // on the streamed body instead of buffering an unbounded blob first.
+  const blob = await readBlobLimited(res, MAX_BYTES);
+  const type = blob.type || res.headers.get('content-type') || '';
+  if (!type.startsWith('image/')) throw new Error(`Not an image (${type || 'unknown'}).`);
+  return blob;
 }
 
 function blobToDataUrl(blob: Blob): Promise<string> {

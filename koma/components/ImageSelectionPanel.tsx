@@ -50,6 +50,7 @@ interface Props {
   onSelectRegion: (candidateId: string, regionId: string) => void;
   onMoveRegion: (candidateId: string, regionId: string, offsetX: number, offsetY: number) => void;
   onResizeRegion: (candidateId: string, regionId: string, width: number, height: number) => void;
+  onManualCapture: (id: string) => void;
   onMarkRegion: (id: string) => void;
   onView: (id: string) => void;
   onCloseView: () => void;
@@ -217,6 +218,7 @@ export function ImageSelectionPanel(p: Props) {
                       selectedRegionId={p.selectedRegion?.candidateId === c.id ? p.selectedRegion.regionId : undefined}
                       onSelectRegion={p.onSelectRegion}
                       onMoveRegion={p.onMoveRegion}
+                      onManualCapture={p.onManualCapture}
                       onToggle={p.onToggle}
                       onRetryExtract={p.onRetryExtract}
                       onRetryTranslate={p.onRetryTranslate}

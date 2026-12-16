@@ -9,15 +9,22 @@ import pytest
 from fastapi.testclient import TestClient
 from PIL import Image
 
+from app import config
 from app.api import primary as primary_api
 from app.core import concurrency
 from app.main import app
+from app.services import account_store as store
 
 
 @pytest.fixture()
-def client():
+def client(tmp_path, monkeypatch):
+    # Isolate the accounts DB: app startup now recovers pending jobs, which
+    # must never run against (or be polluted by) the developer's real DB.
+    monkeypatch.setattr(config, "ACCOUNTS_DB_PATH", tmp_path / "accounts.db")
+    store.reset_connection_for_tests()
     with TestClient(app) as test_client:
         yield test_client
+    store.reset_connection_for_tests()
 
 
 def _png_bytes(w=120, h=160, color=(255, 255, 255)) -> bytes:

@@ -1,6 +1,19 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState, type CSSProperties } from 'react';
 import type { CandidateSnapshot } from '~/stores/image-store';
+import { cssForRegion, regionPlacements } from '~/services/translated-display';
 import { CheckMark } from './ui';
+
+function cssTextToStyle(cssText: string): CSSProperties {
+  const out: Record<string, string> = {};
+  for (const decl of cssText.split(';')) {
+    const colon = decl.indexOf(':');
+    if (colon <= 0) continue;
+    const prop = decl.slice(0, colon).trim().replace(/-([a-z])/g, (_, ch: string) => ch.toUpperCase());
+    const value = decl.slice(colon + 1).trim();
+    if (prop && value) out[prop] = value;
+  }
+  return out as CSSProperties;
+}
 
 interface Props {
   candidate: CandidateSnapshot;
@@ -13,12 +26,60 @@ interface Props {
   onEditRegions: (id: string) => void;
   onMarkRegion: (id: string) => void;
   onView: (id: string) => void;
+  /** True when this is the editor's active image: show its text overlay. */
   editingRegions: boolean;
+  selectedRegionId?: string;
+  onSelectRegion?: (candidateId: string, regionId: string) => void;
+  onMoveRegion?: (candidateId: string, regionId: string, offsetX: number, offsetY: number) => void;
+}
+
+interface ThumbDrag {
+  regionId: string;
+  startX: number;
+  startY: number;
+  baseOffsetX: number;
+  baseOffsetY: number;
+  dx: number;
+  dy: number;
+  moved: boolean;
 }
 
 export function ImagePreview(p: Props) {
   const c = p.candidate;
   const [imgError, setImgError] = useState(false);
+  const wrapRef = useRef<HTMLSpanElement>(null);
+  const [contentBox, setContentBox] = useState<{ left: number; top: number; width: number; height: number } | null>(null);
+  const [drag, setDrag] = useState<ThumbDrag | null>(null);
+  const justDragged = useRef(false);
+
+  // The thumbnail <img> uses object-contain inside a flex box, so the actual
+  // image rect may be letterboxed. Measure the wrapper and compute the
+  // contain rect so overlay coordinates line up at any display size.
+  const naturalW = c.naturalWidth || c.width || 1;
+  const naturalH = c.naturalHeight || c.height || 1;
+  const showOverlay = p.editingRegions && Boolean(c.regions?.length) && !c.showingOriginal;
+  useEffect(() => {
+    if (!showOverlay) return;
+    const el = wrapRef.current;
+    if (!el) return;
+    const measure = () => {
+      const w = el.clientWidth;
+      const h = el.clientHeight;
+      if (!w || !h) return;
+      const scale = Math.min(w / naturalW, h / naturalH);
+      const cw = naturalW * scale;
+      const ch = naturalH * scale;
+      setContentBox((prev) => {
+        const next = { left: (w - cw) / 2, top: (h - ch) / 2, width: cw, height: ch };
+        return prev && Math.abs(prev.left - next.left) < 1 && Math.abs(prev.top - next.top) < 1 &&
+          Math.abs(prev.width - next.width) < 1 && Math.abs(prev.height - next.height) < 1 ? prev : next;
+      });
+    };
+    measure();
+    const ro = new ResizeObserver(measure);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [showOverlay, naturalW, naturalH]);
   const failed = c.status === 'failed' || c.status === 'extract-error';
   const done = c.status === 'done' && c.translatedUrl;
   // Use translatedUrl when available (same source as download), otherwise fall back to original source
@@ -40,6 +101,7 @@ export function ImagePreview(p: Props) {
         className="block w-full cursor-pointer"
       >
         <span
+          ref={wrapRef}
           className="relative flex w-full items-center justify-center overflow-hidden bg-koma-sand-soft min-h-[160px]"
         >
           {previewSrc && !imgError ? (
@@ -64,6 +126,70 @@ export function ImagePreview(p: Props) {
                       : 'Preview unavailable'}
             </span>
           )}
+          {showOverlay && contentBox && (() => {
+            const sx = contentBox.width / naturalW;
+            const sy = contentBox.height / naturalH;
+            const placements = regionPlacements(c.regions ?? [], sx, sy, naturalW, naturalH);
+            return (
+              <span
+                className="absolute overflow-hidden"
+                style={{ left: contentBox.left, top: contentBox.top, width: contentBox.width, height: contentBox.height }}
+              >
+                {placements.map(({ region: r, layout, x, y }) => {
+                  const dragging = drag?.regionId === r.id && drag.moved;
+                  const selected = p.selectedRegionId === r.id;
+                  return (
+                    <span
+                      key={r.id}
+                      role="button"
+                      tabIndex={0}
+                      aria-label={`Text region: ${r.text}`}
+                      title="Click to select, drag to move"
+                      data-koma-region-id={r.id}
+                      onPointerDown={(e) => {
+                        if (e.pointerType === 'mouse' && e.button !== 0) return;
+                        e.stopPropagation();
+                        p.onSelectRegion?.(c.id, r.id);
+                        (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+                        setDrag({ regionId: r.id, startX: e.clientX, startY: e.clientY, baseOffsetX: r.offsetX ?? 0, baseOffsetY: r.offsetY ?? 0, dx: 0, dy: 0, moved: false });
+                      }}
+                      onPointerMove={(e) => {
+                        if (!drag || drag.regionId !== r.id) return;
+                        const dx = e.clientX - drag.startX;
+                        const dy = e.clientY - drag.startY;
+                        setDrag({ ...drag, dx, dy, moved: drag.moved || Math.hypot(dx, dy) > 3 });
+                      }}
+                      onPointerUp={() => {
+                        if (!drag || drag.regionId !== r.id) return;
+                        if (drag.moved) {
+                          justDragged.current = true;
+                          p.onMoveRegion?.(c.id, r.id, Math.round(drag.baseOffsetX + drag.dx / sx), Math.round(drag.baseOffsetY + drag.dy / sy));
+                        }
+                        setDrag(null);
+                      }}
+                      onPointerCancel={() => setDrag(null)}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        if (justDragged.current) { justDragged.current = false; return; }
+                        p.onSelectRegion?.(c.id, r.id);
+                      }}
+                      style={{
+                        ...cssTextToStyle(cssForRegion(r, layout.direction, sx, sy, layout.fontSize, layout.width, layout.height, x + (dragging ? drag.dx : 0), y + (dragging ? drag.dy : 0))),
+                        background: selected ? 'rgba(167,139,250,0.14)' : 'transparent',
+                        outline: selected ? '2px solid #8b5cf6' : undefined,
+                        outlineOffset: selected ? 1 : undefined,
+                        cursor: dragging ? 'grabbing' : 'grab',
+                        touchAction: 'none',
+                        pointerEvents: 'auto',
+                      }}
+                    >
+                      {r.text}
+                    </span>
+                  );
+                })}
+              </span>
+            );
+          })()}
         </span>
         <span
           className={`absolute left-1.5 top-1.5 flex h-5 w-5 items-center justify-center rounded-md shadow-sm ${c.selected ? 'bg-koma-accent' : 'bg-koma-sand-soft/90 ring-1 ring-koma-border'}`}

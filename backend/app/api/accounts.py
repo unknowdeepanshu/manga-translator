@@ -17,7 +17,6 @@ no payment provider in this environment.
 from __future__ import annotations
 
 import logging
-import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
@@ -292,7 +291,10 @@ async def create_job(
         raise HTTPException(
             402, f"Insufficient credits: need {cost}, you have {user['credits']}"
         ) from None
-    threading.Thread(target=_run_job, args=(job_id,), daemon=True).start()
+    # Globally bounded pool (concurrency.submit_job), not a fresh daemon
+    # thread per job; the inflight set also makes a duplicate submission of
+    # the same job id (idempotency race) a no-op instead of a second run.
+    concurrency.submit_job(job_id, _run_job)
     return _with_credits(_job_view(job_id), user["id"])
 
 
@@ -342,7 +344,7 @@ def retry_job(job_id: str, user: dict = Depends(current_user)):
         raise HTTPException(
             402, f"Insufficient credits: need {cost}, you have {fresh['credits'] if fresh else 0}"
         ) from None
-    threading.Thread(target=_run_job, args=(new_job_id,), daemon=True).start()
+    concurrency.submit_job(new_job_id, _run_job)
     return _with_credits(_job_view(new_job_id), user["id"])
 
 
@@ -548,6 +550,24 @@ def _build_diagnostics(
     }
 
 
+def recover_pending_jobs() -> int:
+    """Resubmit jobs left queued/processing by a previous server process.
+
+    Called once at startup (app.main lifespan). Credits were already charged
+    when the job was created, and _run_job skips images already marked done,
+    so recovery neither double-charges nor reprocesses finished images; the
+    once-only refund guard in the ledger keeps refunds consistent.
+    Returns how many jobs were (re)submitted.
+    """
+    recovered = 0
+    for job_id in store.list_recoverable_jobs():
+        if concurrency.submit_job(job_id, _run_job):
+            recovered += 1
+    if recovered:
+        logger.info("Recovered %d job(s) left pending by a previous process", recovered)
+    return recovered
+
+
 def _run_job(job_id: str) -> None:
     """Run every image of a job with bounded concurrency.
 
@@ -568,6 +588,17 @@ def _run_job(job_id: str) -> None:
     outcomes: dict[str, dict[str, Any]] = {}
 
     def run_image(im: dict[str, Any]) -> dict[str, Any]:
+        # Restart recovery resubmits the whole job; images that already
+        # finished are kept exactly as-is (no reprocessing, no re-charge —
+        # the refund guard at the end counts them as done).
+        if im.get("status") == "done" and im.get("result_path"):
+            diag = im.get("diagnostics") or {}
+            ocr_diag = diag.get("ocr") or {}
+            return {
+                "status": "done",
+                "source": ocr_diag.get("language"),
+                "partial": bool(diag.get("partial")),
+            }
         backend_image_id = im.get("backend_image_id")
         if job_id in _cancelled:
             store.update_image(im["id"], status="failed", error="Cancelled")

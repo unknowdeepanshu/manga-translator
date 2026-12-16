@@ -44,6 +44,10 @@ export interface TextRegion {
   fontSize: number;
   /** CSS font-family chosen in the editor; undefined = backend default. */
   fontFamily?: string;
+  /** CSS font-weight (400/700 or 'normal'/'bold'); undefined = normal. */
+  fontWeight?: number | string;
+  /** CSS font-style; undefined = normal. */
+  fontStyle?: 'normal' | 'italic';
   color?: string;
   textAlign?: TextAlign;
   lineHeight?: number;
@@ -56,4 +60,23 @@ export interface TextRegion {
   regionType?: string;
   direction?: 'horizontal' | 'vertical';
   enabled?: boolean;
+}
+
+/**
+ * Snapshot of a region as first assigned by a translation job, before any
+ * user typography/position edits. Used to implement reset selected/all
+ * without re-running OCR or translation.
+ */
+export interface TextRegionDefaults {
+  text: string;
+  fontSize: number;
+  fontFamily?: string;
+  fontWeight?: number | string;
+  fontStyle?: 'normal' | 'italic';
+  color?: string;
+  textAlign?: TextAlign;
+  lineHeight?: number;
+  offsetX?: number;
+  offsetY?: number;
+  hidden?: boolean;
 }

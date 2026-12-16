@@ -143,7 +143,7 @@ export function App() {
           Backend URL
           <span className="mt-1 flex gap-1">
             <input value={apiUrl} onChange={(e) => setApiUrl(e.target.value)}
-              className="min-w-0 flex-1 rounded-lg border border-koma-border bg-white px-2 py-1 text-[12px] text-koma-ink outline-none focus:border-koma-accent" />
+              className="min-w-0 flex-1 rounded-lg border border-koma-border bg-koma-sand-soft px-2 py-1 text-[12px] text-koma-ink outline-none focus:border-koma-accent" />
             <KButton variant="secondary" disabled={busy} onClick={() => void run(async () => { await setApiBase(apiUrl); setNotice('Backend URL saved.'); })}>
               Save
             </KButton>

@@ -62,6 +62,11 @@ IMAGE_SEGMENT_CONCURRENCY = max(1, _env_int("IMAGE_SEGMENT_CONCURRENCY", 1))
 # 30+ image batch cannot exhaust memory; each image still runs the exact same
 # pipeline (/process), failures are isolated per image and refunded.
 JOB_IMAGE_CONCURRENCY = max(1, _env_int("JOB_IMAGE_CONCURRENCY", 2))
+# How many translation jobs run at once, across all users. This is the global
+# bound: without it, every submitted job spawned its own daemon thread (and
+# per-job image pool), so N jobs meant N unbounded thread sets competing for
+# the same CPU/RAM. Queued jobs wait in the shared pool's queue.
+JOB_MAX_CONCURRENT_JOBS = max(1, _env_int("JOB_MAX_CONCURRENT_JOBS", 2))
 TRANSLATE_PROVIDER = os.getenv("TRANSLATE_PROVIDER", "groq")
 LIBRETRANSLATE_URL = os.getenv("LIBRETRANSLATE_URL", "").rstrip("/")
 LIBRETRANSLATE_API_KEY = os.getenv("LIBRETRANSLATE_API_KEY", "")

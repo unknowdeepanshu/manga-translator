@@ -41,6 +41,15 @@ configure_logging()
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+    # Jobs left queued/processing by a previous process (crash/restart) are
+    # resubmitted onto the bounded job pool. Recovery failure must never
+    # block startup — the jobs simply stay pending and visible via /jobs.
+    try:
+        accounts.recover_pending_jobs()
+    except Exception:  # noqa: BLE001
+        import logging
+
+        logging.getLogger(__name__).exception("Pending-job recovery failed at startup")
     yield
     concurrency.shutdown()
 

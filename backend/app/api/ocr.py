@@ -5,6 +5,7 @@ import logging
 from fastapi import APIRouter, HTTPException
 
 from app.api.language import detect_language_for_image
+from app.core import concurrency as _concurrency
 from app.schemas.ocr import ManualRegionRequest, OcrCorrectionRequest, OcrOptions
 from app.services.bubble_detector import detect_bubbles, match_regions_to_bubbles
 from app.services.bubble_ocr import (
@@ -158,8 +159,21 @@ def _retry_region(
     return best_text, best_confidence, best_variant
 
 
-@router.post("/ocr")
 def run_ocr(options: OcrOptions):
+    """OCR under the global sync slot.
+
+    The async primary endpoint already gates on its asyncio semaphore before
+    calling this in a thread; acquiring the threading semaphore here too
+    means sync (/process) and async callers share ONE OCR limit (default 1)
+    instead of each getting their own. Nested acquisition by a single
+    caller is deadlock-free: it serializes on whichever gate frees last.
+    """
+    with _concurrency.ocr_sync_slot():
+        return _run_ocr_impl(options)
+
+
+@router.post("/ocr")
+def _run_ocr_impl(options: OcrOptions):
     try:
         image, meta = _image_for_ocr(options.image_id, options.use_preprocessed)
     except FileNotFoundError as exc:

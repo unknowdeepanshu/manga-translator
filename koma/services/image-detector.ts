@@ -16,6 +16,11 @@ function bgUrl(el: HTMLElement): string {
  * Finds comic-image candidates in the page. Incremental: full scan on
  * Auto Detect, and a MutationObserver-driven incremental scan afterwards
  * so lazy-loaded / infinite-scroll images appear without rescanning all.
+ *
+ * The incremental path queues the exact mutated node, and scan() must
+ * therefore consider the root itself — querySelectorAll() only returns
+ * descendants, which previously made every dynamically inserted (or
+ * attribute-changed) <img>/<canvas> invisible.
  */
 export class ImageDetector {
   private observer: MutationObserver | null = null;
@@ -23,6 +28,8 @@ export class ImageDetector {
   private observedBody: HTMLElement | null = null;
   private timer: ReturnType<typeof setTimeout> | null = null;
   private pending = new Set<HTMLElement>();
+  /** Elements that already have a `load` listener (added once per element). */
+  private loadWatched = new WeakSet<HTMLImageElement>();
 
   start() {
     if (document.body) this.scan(document.body);
@@ -32,7 +39,11 @@ export class ImageDetector {
           if (n instanceof HTMLElement) this.queue(n);
         });
         if (m.type === 'attributes' && m.target instanceof HTMLElement) {
-          if (m.attributeName === 'src' || m.attributeName === 'srcset' || m.attributeName === 'style' || m.attributeName === 'class') {
+          if (
+            m.attributeName === 'src' || m.attributeName === 'srcset' ||
+            m.attributeName === 'style' || m.attributeName === 'class' ||
+            m.attributeName === 'data-src'
+          ) {
             this.queue(m.target);
           }
         }
@@ -67,15 +78,20 @@ export class ImageDetector {
     this.bodyObserver = null;
     this.observedBody = null;
     if (this.timer) clearTimeout(this.timer);
+    this.timer = null;
+    this.pending.clear();
   }
 
   private queue(el: HTMLElement) {
     this.pending.add(el);
     if (this.timer) clearTimeout(this.timer);
     this.timer = setTimeout(() => {
+      this.timer = null;
       const roots = [...this.pending];
       this.pending.clear();
-      roots.forEach((r) => this.scan(r, false));
+      // includeRoot=true: queued nodes are leaf candidates themselves
+      // (an inserted <img>, or an <img> whose src just changed).
+      roots.forEach((r) => this.scan(r, true));
       imageStore.pruneDetached();
     }, 250);
   }
@@ -91,33 +107,28 @@ export class ImageDetector {
         id: el.id,
       });
       if (score < MIN_SCORE) return;
+      // imageStore.add() dedupes by element and, for an existing record,
+      // refreshes src + measurements while keeping the user's selection.
       imageStore.add({ element: el, kind, src, width: w, height: h });
     };
 
-    const imgs = scope.querySelectorAll('img');
-    imgs.forEach((img) => {
-      const el = img as HTMLImageElement;
+    const considerImg = (raw: Element) => {
+      const el = raw as HTMLImageElement;
+      if (el.closest('[data-koma-ui]')) return;
       const src = el.currentSrc || el.src || el.dataset.src || '';
       const w = el.naturalWidth || el.clientWidth;
       const h = el.naturalHeight || el.clientHeight;
-      // Skip our own overlay/badge imagery if any.
-      if (el.closest('[data-koma-ui]')) return;
       consider(el, 'img', src, w, h, '');
-      el.addEventListener('load', () => {
-        const s2 = el.currentSrc || el.src;
-        if (s2 && !imageStore.has(el, s2)) this.scan(el.parentElement ?? document.body, false);
-      }, { once: true });
-    });
+      this.watchLoad(el, considerImg);
+    };
 
-    const canvases = scope.querySelectorAll('canvas');
-    canvases.forEach((c) => {
-      const el = c as HTMLCanvasElement;
+    const considerCanvas = (raw: Element) => {
+      const el = raw as HTMLCanvasElement;
+      if (el.closest('[data-koma-ui]')) return;
       consider(el, 'canvas', '', el.width, el.height, 'canvas');
-    });
+    };
 
-    // Background-image pages (only elements with a real URL and comic size).
-    const all = scope.querySelectorAll<HTMLElement>('div, section, article, figure, a, span');
-    all.forEach((el) => {
+    const considerBackground = (el: HTMLElement) => {
       if (el.closest('[data-koma-ui]')) return;
       const rect = el.getBoundingClientRect();
       if (rect.width < 300 || rect.height < 300) return;
@@ -126,12 +137,38 @@ export class ImageDetector {
       // Avoid registering containers that merely wrap a single <img> page.
       if (el.querySelectorAll('img').length === 1 && rect.width <= (el.querySelector('img')?.clientWidth ?? 0) + 4) return;
       consider(el, 'background', url, Math.round(rect.width), Math.round(rect.height), '');
-    });
+    };
 
+    // The root itself: querySelectorAll below only sees descendants, so an
+    // incrementally queued <img>/<canvas>/background element was missed
+    // entirely before this.
     if (includeRoot && root instanceof HTMLElement) {
-      if (root.querySelectorAll('img').length === 0 && root.tagName === 'IMG') {
-        // handled above via querySelectorAll on parent scope misses root itself
+      if (root.tagName === 'IMG') considerImg(root);
+      else if (root.tagName === 'CANVAS') considerCanvas(root);
+      else if (['DIV', 'SECTION', 'ARTICLE', 'FIGURE', 'A', 'SPAN'].includes(root.tagName)) {
+        considerBackground(root);
       }
     }
+
+    scope.querySelectorAll('img').forEach(considerImg);
+    scope.querySelectorAll('canvas').forEach(considerCanvas);
+
+    // Background-image pages (only elements with a real URL and comic size).
+    scope.querySelectorAll<HTMLElement>('div, section, article, figure, a, span')
+      .forEach(considerBackground);
+  }
+
+  /**
+   * One `load` listener per element (previously every scan added another).
+   * Fires when a lazy image's real bitmap arrives, then re-considers that
+   * exact element so src/natural size refresh in the store.
+   */
+  private watchLoad(el: HTMLImageElement, reconsider: (el: HTMLImageElement) => void) {
+    if (this.loadWatched.has(el)) return;
+    this.loadWatched.add(el);
+    el.addEventListener('load', () => {
+      this.loadWatched.delete(el);
+      if (el.isConnected) reconsider(el);
+    }, { once: true });
   }
 }

@@ -4,6 +4,7 @@ import cv2
 import numpy as np
 from fastapi import APIRouter, HTTPException
 
+from app.core import concurrency as _concurrency
 from app.schemas.text_removal import TextRemovalRequest
 from app.services.text_remover import (
     _mask_overlay,
@@ -19,8 +20,14 @@ from app.utils.image_utils import read_image_bgr, write_image
 router = APIRouter()
 
 
-@router.post("/text-removal")
 def text_removal(req: TextRemovalRequest):
+    """Text removal under the global sync inpaint slot (see ocr.run_ocr)."""
+    with _concurrency.inpaint_sync_slot():
+        return _text_removal_impl(req)
+
+
+@router.post("/text-removal")
+def _text_removal_impl(req: TextRemovalRequest):
     try:
         meta = store.load_meta(req.image_id)
     except FileNotFoundError as exc:

@@ -1,5 +1,6 @@
 import type { BackgroundRequest, BackgroundResponse } from '~/types/messages';
 import { getApiBase } from '~/services/api-config';
+import { readBlobLimited } from '~/utils/limited-blob';
 
 const MAX_BYTES = 25 * 1024 * 1024;
 
@@ -85,8 +86,11 @@ async function fetchImageBlob(url: string): Promise<Blob> {
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const len = Number(res.headers.get('content-length') ?? 0);
       if (len > MAX_BYTES) throw new Error('Image exceeds 25 MB limit.');
-      const blob = await res.blob();
-      if (!blob.type.startsWith('image/')) throw new Error(`Not an image (${blob.type || 'unknown'}).`);
+      // Content-Length is often absent (chunked/gzip): enforce the same cap
+      // on the streamed body instead of buffering an unbounded blob first.
+      const blob = await readBlobLimited(res, MAX_BYTES);
+      const type = blob.type || res.headers.get('content-type') || '';
+      if (!type.startsWith('image/')) throw new Error(`Not an image (${type || 'unknown'}).`);
       return blob;
     } catch (e) {
       if (credentials === 'omit') throw e;

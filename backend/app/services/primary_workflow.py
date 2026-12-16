@@ -6,6 +6,7 @@ from typing import Any, Iterable
 import cv2
 import numpy as np
 
+from app.core import concurrency as _concurrency
 from app.services.region_normalization import (
     language_label,
     normalize_region_type,
@@ -188,6 +189,25 @@ def regions_from_models(regions: list[Any]) -> list[dict[str, Any]]:
 
 
 def run_text_removal_job(
+    image_bgr: np.ndarray,
+    regions: list[dict[str, Any]],
+    options: dict[str, Any],
+    stored_bubbles: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Text removal under the global sync inpaint slot.
+
+    Primary's async endpoint gates before calling this (asyncio semaphore +
+    optional process pool); the threading slot here ensures sync-pipeline
+    callers of this worker share the same INPAINT_MAX_CONCURRENCY ceiling.
+    Note: when dispatched to a process pool the slot is acquired in the
+    parent around dispatch in the async path, and in the child here — the
+    binding constraint is the configured worker/slot count either way.
+    """
+    with _concurrency.inpaint_sync_slot():
+        return _run_text_removal_job_impl(image_bgr, regions, options, stored_bubbles)
+
+
+def _run_text_removal_job_impl(
     image_bgr: np.ndarray,
     regions: list[dict[str, Any]],
     options: dict[str, Any],

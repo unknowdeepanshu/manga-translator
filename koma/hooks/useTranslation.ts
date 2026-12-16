@@ -6,6 +6,7 @@ import { applyTranslation, renderRegionOverlay } from '~/services/translated-dis
 import { translationApi, ApiError } from '~/services/translation-api';
 import { authService } from '~/services/auth-service';
 import { creditService, InsufficientCreditsError } from '~/services/credit-service';
+import { editorStore, withGlobalFontFamily } from '~/stores/editor-store';
 import { pageFilename } from '~/utils/image-validation';
 import type { JobImageResult, TranslationJob } from '~/types/translation';
 
@@ -274,6 +275,11 @@ export function useTranslation() {
             height: r.height ?? 0,
             fontSize: r.font_size ?? r.fontSize ?? 14,
             fontFamily: r.font_family ?? r.fontFamily ?? undefined,
+            fontWeight: r.font_weight ?? r.fontWeight ?? undefined,
+            fontStyle: r.font_style ?? r.fontStyle ?? undefined,
+            color: r.color ?? undefined,
+            textAlign: r.text_align ?? r.textAlign ?? undefined,
+            lineHeight: r.line_height ?? r.lineHeight ?? undefined,
             regionType: r.region_type,
             direction: r.orientation === 'vertical' ? 'vertical' : 'horizontal',
             enabled: r.enabled ?? true,
@@ -292,12 +298,19 @@ export function useTranslation() {
           const rec = imageStore.get(c.id);
           if (!rec) continue;
           const previous = rec.translatedUrl;
-          rec.regions = regions;
+          // Snapshot backend defaults for reset, then stamp the current
+          // global font family so new regions inherit it (font family is
+          // always global; other per-region values stay as assigned).
+          editorStore.captureDefaults(c.id, regions, true);
+          const finalRegions = editorStore.state.globalFontFamily
+            ? withGlobalFontFamily(regions, editorStore.state.globalFontFamily)
+            : regions;
+          rec.regions = finalRegions;
           imageStore.patch(c.id, {
-            regions,
+            regions: finalRegions,
             status: 'done',
             progress: 100,
-            progressLabel: regions.length ? 'Done' : 'No text found',
+            progressLabel: finalRegions.length ? 'Done' : 'No text found',
           });
           if (previous?.startsWith('blob:')) URL.revokeObjectURL(previous);
           if (translatedUrl) {

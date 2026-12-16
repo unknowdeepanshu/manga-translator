@@ -52,7 +52,14 @@ class ImageStore extends MiniStore {
   add(input: { element: HTMLElement; kind: ImageKind; src: string; width: number; height: number }): string {
     const existing = this.idForElement(input.element, input.src);
     if (existing) {
-      this.patch(existing, { src: input.src || this.records.get(existing)!.src });
+      // Re-scan of the same element (e.g. after lazy load): refresh the
+      // source AND measurements — the first sighting may have had 0/stale
+      // natural size. Selection/status are preserved untouched.
+      const patch: Patch = {};
+      if (input.src) patch.src = input.src;
+      if (input.width > 0) { patch.width = input.width; patch.naturalWidth = input.width; }
+      if (input.height > 0) { patch.height = input.height; patch.naturalHeight = input.height; }
+      if (Object.keys(patch).length) this.patch(existing, patch);
       return existing;
     }
     const id = `img-${++this.orderCounter}-${Math.random().toString(36).slice(2, 8)}`;

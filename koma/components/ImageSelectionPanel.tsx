@@ -1,6 +1,7 @@
 import { useRef } from 'react';
 import type { CandidateSnapshot } from '~/stores/image-store';
 import type { PanelStep } from '~/stores/translation-store';
+import type { EditorScope, SelectedRegionRef } from '~/stores/editor-store';
 import { TARGET_LANGUAGES } from '~/types/translation';
 import { ImagePreview } from './ImagePreview';
 import { TranslationSettings } from './TranslationSettings';
@@ -20,9 +21,14 @@ interface Props {
   targetLang: string;
   error?: string;
   creditRefreshKey: number;
-  editingCandidateId?: string;
-  editingRegionId?: string;
   viewingCandidateId?: string;
+  /** Editor availability/visibility, synchronized with translation results. */
+  hasTranslated: boolean;
+  editorOpen: boolean;
+  editorScope: EditorScope;
+  globalFontFamily: string;
+  selectedRegion?: SelectedRegionRef;
+  activeCandidateId?: string;
   onClose: () => void;
   /** Drag delta in px; KomaRoot moves launcher + panel together. */
   onDrag: (dx: number, dy: number) => void;
@@ -40,11 +46,19 @@ interface Props {
   onToggleDisplay: (id: string, original: boolean) => void;
   onEditRegions: (id: string) => void;
   onOpenEditor: (id: string, regionId?: string) => void;
+  onToggleEditor: () => void;
+  onSelectRegion: (candidateId: string, regionId: string) => void;
+  onMoveRegion: (candidateId: string, regionId: string, offsetX: number, offsetY: number) => void;
   onMarkRegion: (id: string) => void;
   onView: (id: string) => void;
   onCloseView: () => void;
-  onChangeRegion: (candidateId: string, regionId: string, patch: RegionEdit) => void;
-  onSaveRegion: (candidateId: string, regionId: string, patch: RegionEdit) => void;
+  onChangeRegion: (candidateId: string, regionId: string, patch: Partial<RegionEdit>) => void;
+  onTypography: (patch: Partial<RegionEdit>) => void;
+  onFontFamilyChange: (fontFamily: string) => void;
+  onScopeChange: (scope: EditorScope) => void;
+  onResetPosition: () => void;
+  onResetSelected: () => void;
+  onResetAll: () => void;
   onOpenSettings: () => void;
   onBackToImages: () => void;
   onConfirmTranslate: (lang: string) => void;
@@ -52,20 +66,25 @@ interface Props {
 }
 
 /**
- * Layout: fixed header+actions, scrollable middle, fixed bottom bar.
- * Height is capped at 80vh so Translate is always reachable.
- * Position is controlled by KomaRoot so the panel and launcher drag as a group.
+ * Layout: left workspace (fixed header+actions, scrollable middle, fixed
+ * bottom bar) plus an optional right-side Text Editor panel. The editor is
+ * not a modal — the workspace stays visible and usable beside it — and the
+ * whole group widens/narrows with the toggle (KomaRoot accounts for the
+ * width when placing/dragging). Height is capped at 80vh.
  */
 export function ImageSelectionPanel(p: Props) {
   const dragRef = useRef<{ lastX: number; lastY: number } | null>(null);
 
   if (!p.open) return null;
 
-  const editing = p.candidates.find((c) => c.id === p.editingCandidateId);
   const viewing = p.candidates.find((c) => c.id === p.viewingCandidateId);
   const finished = p.step === 'processing' && p.candidates.length > 0 &&
     p.candidates.every((c) => !['processing', 'extracting', 'queued'].includes(c.status));
   const actionsDisabled = p.step !== 'images';
+  const showEditor = p.editorOpen && p.hasTranslated;
+  const firstTranslated = p.candidates.find((c) => c.translatedUrl);
+  const activeCandidateId =
+    p.selectedRegion?.candidateId ?? p.activeCandidateId ?? firstTranslated?.id;
 
   const onHeaderDown = (e: React.PointerEvent) => {
     // Never start a header drag from a control: setPointerCapture retargets the
@@ -94,9 +113,17 @@ export function ImageSelectionPanel(p: Props) {
       <section
         role="dialog" aria-label="Koma — Manga translator"
         data-koma-ui="panel"
-        className="koma-pop pointer-events-auto fixed z-[2147483646] flex w-[360px] max-w-[calc(100vw-16px)] flex-col overflow-hidden rounded-2xl border border-koma-border bg-koma-bg shadow-[0_8px_32px_rgba(36,35,33,0.22)]"
-        style={{ left: p.pos?.x ?? 16, top: p.pos?.y ?? 64, height: 'min(80vh, 680px)' }}
+        data-editor-open={showEditor ? 'true' : 'false'}
+        className="koma-pop pointer-events-auto fixed z-[2147483646] flex max-w-[calc(100vw-16px)] overflow-hidden rounded-2xl border border-koma-border bg-koma-bg shadow-[0_8px_32px_rgba(36,35,33,0.22)]"
+        style={{
+          left: p.pos?.x ?? 16,
+          top: p.pos?.y ?? 64,
+          height: 'min(80vh, 680px)',
+          width: showEditor ? 'min(680px, calc(100vw - 16px))' : 'min(360px, calc(100vw - 16px))',
+        }}
       >
+        {/* LEFT: image workspace (expands to full width when the editor closes) */}
+        <div className={`flex min-h-0 shrink-0 flex-col bg-koma-bg ${showEditor ? 'w-[360px] max-w-[62%]' : 'w-full'}`}>
         {/* A. Fixed header + actions */}
         <header className="shrink-0 border-b border-koma-border bg-koma-panel">
           <div
@@ -119,6 +146,19 @@ export function ImageSelectionPanel(p: Props) {
             <KButton variant="secondary" className="flex-1" disabled={actionsDisabled} onClick={p.onScreenshot}>Screenshot</KButton>
             <KButton variant="secondary" className="flex-1" disabled={actionsDisabled} onClick={p.onRescan}>Rescan</KButton>
           </div>
+          {p.hasTranslated && (
+            <div className="px-3 pb-2.5">
+              <KButton
+                variant={showEditor ? 'primary' : 'secondary'}
+                className="w-full"
+                aria-pressed={showEditor}
+                aria-label="Toggle Text Editor"
+                onClick={p.onToggleEditor}
+              >
+                Text Editor
+              </KButton>
+            </div>
+          )}
         </header>
 
         {p.error && p.step === 'images' && (
@@ -172,7 +212,10 @@ export function ImageSelectionPanel(p: Props) {
                       key={c.id}
                       candidate={c}
                       index={i}
-                      editingRegions={p.editingCandidateId === c.id}
+                      editingRegions={showEditor && activeCandidateId === c.id}
+                      selectedRegionId={p.selectedRegion?.candidateId === c.id ? p.selectedRegion.regionId : undefined}
+                      onSelectRegion={p.onSelectRegion}
+                      onMoveRegion={p.onMoveRegion}
                       onToggle={p.onToggle}
                       onRetryExtract={p.onRetryExtract}
                       onRetryTranslate={p.onRetryTranslate}
@@ -186,18 +229,6 @@ export function ImageSelectionPanel(p: Props) {
                 </div>
               )}
             </div>
-
-            {editing?.regions?.length ? (
-              <div className="max-h-[38%] shrink-0 overflow-y-auto px-3 pb-2">
-                <TextEditor
-                  regions={editing.regions}
-                  initialRegionId={p.editingRegionId}
-                  onChange={(regionId, patch) => p.onChangeRegion(editing.id, regionId, patch)}
-                  onSave={(regionId, patch) => p.onSaveRegion(editing.id, regionId, patch)}
-                  onClose={() => p.onEditRegions(editing.id)}
-                />
-              </div>
-            ) : null}
 
             {/* C. Fixed bottom translation bar */}
             <footer className="flex shrink-0 items-center gap-2 border-t border-koma-border bg-koma-panel px-3 py-2.5">
@@ -222,11 +253,43 @@ export function ImageSelectionPanel(p: Props) {
             </footer>
           </>
         )}
+        </div>
+
+        {/* RIGHT: toggle-based Text Editor */}
+        {showEditor && (
+          <aside
+            aria-label="Text Editor"
+            data-koma-ui="text-editor-panel"
+            className="flex min-w-[220px] flex-1 flex-col border-l border-koma-border bg-koma-panel"
+          >
+            <div className="koma-scroll min-h-0 flex-1 overflow-y-auto">
+              <TextEditor
+                candidates={p.candidates}
+                selected={p.selectedRegion}
+                activeCandidateId={activeCandidateId}
+                scope={p.editorScope}
+                globalFontFamily={p.globalFontFamily}
+                onScopeChange={p.onScopeChange}
+                onSelectRegion={p.onSelectRegion}
+                onClose={p.onToggleEditor}
+                onChangeRegion={p.onChangeRegion}
+                onTypography={p.onTypography}
+                onFontFamilyChange={p.onFontFamilyChange}
+                onResetPosition={p.onResetPosition}
+                onResetSelected={p.onResetSelected}
+                onResetAll={p.onResetAll}
+              />
+            </div>
+          </aside>
+        )}
       </section>
 
       {viewing ? (
         <OverlayViewer
           candidate={viewing}
+          selectedRegionId={p.selectedRegion?.candidateId === viewing.id ? p.selectedRegion.regionId : undefined}
+          onSelectRegion={(regionId) => p.onSelectRegion(viewing.id, regionId)}
+          onMoveRegion={(regionId, offsetX, offsetY) => p.onMoveRegion(viewing.id, regionId, offsetX, offsetY)}
           onClose={p.onCloseView}
           onEditRegion={(regionId) => {
             p.onCloseView();

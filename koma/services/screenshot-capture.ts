@@ -12,6 +12,9 @@ export interface VisibleRect { x: number; y: number; width: number; height: numb
  * images whose pixels cannot be read via canvas.
  */
 export async function captureVisibleRegion(rect: VisibleRect): Promise<Blob> {
+  if (!rect || ![rect.x, rect.y, rect.width, rect.height].every(Number.isFinite) || rect.width < 1 || rect.height < 1) {
+    throw new Error('Invalid screenshot region.');
+  }
   const resp = (await chrome.runtime.sendMessage({
     type: 'koma:capture-visible',
     rect,
@@ -45,9 +48,9 @@ export async function captureVisibleCrop(el: HTMLElement): Promise<Blob> {
   // Determine if any part of the element intersects the viewport.
   const visible = intersectViewport(rect);
   if (!visible) {
-    // Element is entirely off-screen.  Return a flag so the caller can
-    // decide to scroll first, rather than immediately throwing.
-    return null as any;
+    // Honest failure instead of `null as any`: callers that need off-screen
+    // elements scroll first (see screenshotWithScroll in image-extractor).
+    throw new Error('Element is outside the viewport; scroll it into view before capturing.');
   }
   return captureVisibleRegion(visible);
 }

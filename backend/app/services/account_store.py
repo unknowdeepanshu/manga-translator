@@ -296,6 +296,22 @@ def get_job(job_id: str) -> dict | None:
     return dict(row) if row else None
 
 
+def list_recoverable_jobs(limit: int = 100) -> list[str]:
+    """Jobs left queued/processing by a previous server process.
+
+    Their credit charge already happened (ledger row exists), so recovery
+    resubmits them on the bounded job pool rather than refunding; images
+    already marked done are skipped by the runner, and the refund ledger
+    guard still prevents any double refund.
+    """
+    rows = db().execute(
+        "SELECT id FROM jobs WHERE status IN ('queued', 'processing') "
+        "ORDER BY created_at ASC LIMIT ?",
+        (limit,),
+    ).fetchall()
+    return [r["id"] for r in rows]
+
+
 def list_jobs(user_id: str, limit: int = 50) -> list[dict]:
     rows = db().execute(
         "SELECT j.*, COUNT(i.id) AS image_count FROM jobs j LEFT JOIN job_images i ON i.job_id=j.id "

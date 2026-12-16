@@ -9,6 +9,7 @@
     "build": "wxt build",
     "zip": "wxt zip",
     "typecheck": "tsc --noEmit",
+    "check:overlay": "node scripts/check-overlay-and-blob.mjs",
     "lint": "eslint entrypoints components services hooks stores types utils",
     "prepare": "wxt prepare"
   },

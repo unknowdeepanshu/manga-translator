@@ -2,11 +2,17 @@ from __future__ import annotations
 
 import os
 import re
+import time
+from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import TimeoutError as FuturesTimeoutError
 from typing import Any
 
 import httpx
 
 from app.config import (
+    DEEP_TRANSLATOR_MAX_CHARS,
+    DEEP_TRANSLATOR_RETRIES,
+    DEEP_TRANSLATOR_TIMEOUT_SECONDS,
     LIBRETRANSLATE_API_KEY,
     LIBRETRANSLATE_URL,
     GROQ_API_KEY,
@@ -20,6 +26,20 @@ from app.config import (
 from app.utils.language_utils import translate_codes
 
 LIBRE_LANG = {"ja": "ja", "ko": "ko", "zh": "zh", "en": "en"}
+
+# Accepted spellings for the (keyless) Deep Translator / Google provider.
+DEEP_TRANSLATOR_ALIASES = {
+    "deep_translator",
+    "deep-translator",
+    "deep translator",
+    "google",
+    "google_translator",
+    "googletranslator",
+    "google-translate",
+}
+
+_GOOGLE_LANG = {"zh": "zh-CN", "zh-tw": "zh-TW", "zh-hk": "zh-TW", "zh-hant": "zh-TW"}
+_AUTO_SOURCE = {"", "auto", "unknown", "und", "detect"}
 
 
 class TranslationProviderError(RuntimeError):
@@ -57,7 +77,9 @@ def translate_lines(
     context: str | None = None,
 ) -> tuple[list[dict[str, Any]], str, list[str]]:
     src, tgt = translate_codes(source_lang, target_lang)
-    chosen = (provider or TRANSLATE_PROVIDER or "mock").lower()
+    chosen = (provider or TRANSLATE_PROVIDER or "mock").strip().lower()
+    if chosen in DEEP_TRANSLATOR_ALIASES:
+        chosen = "deep_translator"
     glossary = glossary or []
     warnings: list[str] = []
     out: list[dict[str, Any]] = []
@@ -74,6 +96,7 @@ def translate_lines(
         )
 
     batch_texts = [apply_glossary(item.get("text") or item.get("source_text") or "", glossary) for item in lines]
+    statuses: list[str] | None = None
 
     if chosen == "libre":
         translated = _libre_batch(batch_texts, src, tgt, warnings)
@@ -93,17 +116,26 @@ def translate_lines(
         )
     elif chosen in ("openai", "llm"):
         translated = _openai_batch(batch_texts, src, tgt, context, glossary, warnings)
+    elif chosen == "deep_translator":
+        # Baseline per-region provider: failures keep the original text and
+        # are reported per region instead of failing the whole batch/job.
+        translated, statuses = _deep_translator_batch(batch_texts, src, tgt, warnings)
     else:
         translated = [mock_translate(t, src, tgt) for t in batch_texts]
         chosen = "mock"
 
-    for item, src_text, dst in zip(lines, batch_texts, translated):
+    if statuses is None:
+        statuses = ["empty" if not t.strip() else "ok" for t in batch_texts]
+
+    for item, src_text, dst, status in zip(lines, batch_texts, translated, statuses):
         out.append(
             {
                 "region_id": item["region_id"],
                 "source_text": item.get("text") or item.get("source_text") or "",
                 "translated_text": dst,
                 "provider": chosen,
+                "status": status,
+                "target_lang": tgt,
                 "edited": False,
             }
         )
@@ -132,6 +164,141 @@ def _libre_batch(texts: list[str], src: str, tgt: str, warnings: list[str]) -> l
         warnings.append(f"LibreTranslate failed ({exc}); falling back to mock.")
         return [mock_translate(t, src, tgt) for t in texts]
     return results
+
+
+def _google_lang_code(code: str) -> str:
+    key = (code or "").strip().lower()
+    return _GOOGLE_LANG.get(key, code)
+
+
+def _make_google_translator(source: str, target: str):
+    """Factory seam for tests; the real translator is built per attempt
+    because a timed-out attempt may still be holding its instance."""
+    from deep_translator import GoogleTranslator
+
+    return GoogleTranslator(source=source, target=target)
+
+
+def _is_rate_limit_error(exc: BaseException) -> bool:
+    message = str(exc).lower()
+    return (
+        exc.__class__.__name__ == "TooManyRequests"
+        or "429" in message
+        or "too many requests" in message
+        or "rate limit" in message
+    )
+
+
+def _deep_translate_chunk(text: str, source: str, target: str) -> str:
+    """One attempt, time-boxed: GoogleTranslator's transport takes no
+    timeout, so run it on a single worker and abandon it on expiry."""
+    translator = _make_google_translator(source, target)
+    executor = ThreadPoolExecutor(max_workers=1)
+    future = executor.submit(translator.translate, text)
+    try:
+        return future.result(timeout=DEEP_TRANSLATOR_TIMEOUT_SECONDS)
+    finally:
+        executor.shutdown(wait=False, cancel_futures=True)
+
+
+def _deep_translate_with_retries(text: str, source: str, target: str) -> str:
+    last_exc: BaseException | None = None
+    for attempt in range(DEEP_TRANSLATOR_RETRIES + 1):
+        try:
+            return _deep_translate_chunk(text, source, target)
+        except Exception as exc:  # noqa: BLE001 - retried, then reported per region
+            last_exc = exc
+            if attempt < DEEP_TRANSLATOR_RETRIES:
+                backoff = min(8.0, 0.5 * (2 ** attempt))
+                if _is_rate_limit_error(exc):
+                    backoff *= 2
+                time.sleep(backoff)
+    assert last_exc is not None
+    raise last_exc
+
+
+_SENTENCE_SPLIT = re.compile(r"\n+|(?<=[.!?。！？])\s+|(?<=[。！？])")
+
+
+def _split_text_for_translation(text: str, max_chars: int) -> list[str]:
+    """Split long dialogue on sentence/paragraph boundaries (hard-splitting
+    only single over-long units) so no request exceeds the provider limit.
+    Region-internal line breaks are preserved by the unit boundaries."""
+    if len(text) <= max_chars:
+        return [text]
+    units: list[str] = []
+    for unit in _SENTENCE_SPLIT.split(text):
+        if not unit:
+            continue
+        while len(unit) > max_chars:
+            units.append(unit[:max_chars])
+            unit = unit[max_chars:]
+        units.append(unit)
+    chunks: list[str] = []
+    current = ""
+    for unit in units:
+        candidate = unit if not current else current + unit
+        if len(candidate) <= max_chars:
+            current = candidate
+        else:
+            chunks.append(current)
+            current = unit
+    if current:
+        chunks.append(current)
+    return chunks or [text[:max_chars]]
+
+
+def _deep_translator_batch(
+    texts: list[str], src: str, tgt: str, warnings: list[str]
+) -> tuple[list[str], list[str]]:
+    """Translate region by region, in reading order, without merging
+    bubbles. This is a baseline (non-context-aware) provider: each region
+    keeps its own status and its original text when translation fails."""
+    google_src = "auto" if src.strip().lower() in _AUTO_SOURCE else _google_lang_code(src)
+    google_tgt = _google_lang_code(tgt)
+    try:
+        _make_google_translator(google_src, google_tgt)
+    except ImportError as exc:
+        raise TranslationConfigurationError(
+            "deep-translator is not installed. Run: pip install deep-translator"
+        ) from exc
+    except Exception:  # noqa: BLE001 - invalid language etc. surfaces per region below
+        pass
+
+    same_language = google_src != "auto" and google_src.lower() == google_tgt.lower()
+    results: list[str] = []
+    statuses: list[str] = []
+    failures = 0
+    for index, text in enumerate(texts):
+        if not text.strip():
+            results.append(text)
+            statuses.append("empty")
+            continue
+        if same_language:
+            results.append(text)
+            statuses.append("ok")
+            continue
+        try:
+            parts = [
+                _deep_translate_with_retries(chunk, google_src, google_tgt)
+                for chunk in _split_text_for_translation(text, DEEP_TRANSLATOR_MAX_CHARS)
+            ]
+            joined = " ".join(part.strip() for part in parts if part and part.strip())
+            results.append(joined or text)
+            statuses.append("ok")
+        except Exception as exc:  # noqa: BLE001 - one region must not fail the job
+            failures += 1
+            results.append(text)
+            statuses.append("failed")
+            if failures <= 5:
+                warnings.append(
+                    f"Deep Translator failed for region {index + 1} ({exc}); kept original text."
+                )
+    if failures > 5:
+        warnings.append(
+            f"Deep Translator failed for {failures} region(s); original text was kept for those regions."
+        )
+    return results, statuses
 
 
 def _openai_batch(

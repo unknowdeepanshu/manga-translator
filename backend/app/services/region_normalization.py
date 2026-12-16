@@ -146,6 +146,7 @@ def normalized_region_metadata(
         "reading_direction": reading_direction(orientation, source_code),
         "enabled": bool(region.get("enabled", True)),
         "status": region.get("status"),
+        "translation_status": region.get("translation_status"),
         "warnings": list(region.get("warnings") or []),
         "translated_text": str(translated) if translated is not None else "",
     }

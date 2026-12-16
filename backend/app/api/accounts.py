@@ -391,10 +391,13 @@ def _build_regions(
     ocr = file_store.load_json(backend_image_id, "ocr.json") or {}
     translation = file_store.load_json(backend_image_id, "translation.json") or {}
     translated: dict[str, str] = {}
+    translated_status: dict[str, str] = {}
     for line in translation.get("lines") or []:
         region_id = line.get("region_id")
         if region_id is not None:
             translated[str(region_id)] = line.get("translated_text") or ""
+            if line.get("status"):
+                translated_status[str(region_id)] = str(line["status"])
     source_code = ocr.get("language") or source_lang or "auto"
 
     regions: list[dict[str, Any]] = []
@@ -405,6 +408,9 @@ def _build_regions(
         # for this region, so the helper falls back to the original text.
         candidate["translated_text"] = (
             translated.get(str(region_id)) if region_id is not None else None
+        )
+        candidate["translation_status"] = (
+            translated_status.get(str(region_id)) if region_id is not None else None
         )
         metadata = normalized_region_metadata(
             candidate, source_language=source_code

@@ -281,6 +281,7 @@ export function useTranslation() {
             textAlign: r.text_align ?? r.textAlign ?? undefined,
             lineHeight: r.line_height ?? r.lineHeight ?? undefined,
             regionType: r.region_type,
+            translationStatus: r.translation_status ?? r.translationStatus ?? undefined,
             direction: r.orientation === 'vertical' ? 'vertical' : 'horizontal',
             enabled: r.enabled ?? true,
             bubble_id: r.bubble_id,

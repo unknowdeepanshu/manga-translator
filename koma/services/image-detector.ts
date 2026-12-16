@@ -4,6 +4,47 @@ import type { ImageKind } from '~/types/image';
 
 const BG_RE = /url\(["']?(.*?)["']?\)/;
 
+/** Lazy-loading attributes used by reading sites to defer the real URL. */
+const LAZY_ATTRS = ['data-src', 'data-original', 'data-lazy-src', 'data-hi-res-src'];
+
+/** True for empty/data-URI/tiny-bitmap placeholder sources (lazy sites often
+ *  park a 1x1 transparent GIF in `src` until the real page scrolls in). */
+function looksLikePlaceholder(el: HTMLImageElement, src: string): boolean {
+  if (!src || src.startsWith('data:')) return true;
+  return el.naturalWidth > 0 && el.naturalWidth <= 2 && el.clientWidth >= 280;
+}
+
+/** Largest srcset candidate by width (then density) descriptor. */
+function bestSrcsetUrl(el: HTMLImageElement): string {
+  let best = '';
+  let bestScore = -1;
+  for (const entry of (el.srcset || '').split(',')) {
+    const parts = entry.trim().split(/\s+/).filter(Boolean);
+    const url = parts[0] ?? '';
+    if (!url || url.startsWith('data:')) continue;
+    const desc = parts[1] ?? '';
+    const w = /^(\d+)w$/.exec(desc);
+    const x = /^([\d.]+)x$/.exec(desc);
+    const score = w ? Number(w[1]) : x ? Number(x[1]) * 1000 : 0;
+    if (score > bestScore) { bestScore = score; best = url; }
+  }
+  return best;
+}
+
+/**
+ * Resolve the URL to extract for an <img>. A real loaded `currentSrc` wins
+ * (its natural size matches the registered dimensions, which the overlay
+ * scaling relies on). Only when the current source is a placeholder do we
+ * fall back to lazy attributes / the largest srcset candidate.
+ */
+export function resolveImgSrc(el: HTMLImageElement): { src: string; placeholder: boolean } {
+  const current = el.currentSrc || el.src || '';
+  if (current && !looksLikePlaceholder(el, current)) return { src: current, placeholder: false };
+  const lazy = LAZY_ATTRS.map((a) => el.getAttribute(a) ?? '').find(Boolean);
+  const srcset = bestSrcsetUrl(el);
+  return { src: lazy || srcset || current, placeholder: !lazy && !srcset };
+}
+
 function bgUrl(el: HTMLElement): string {
   const bg = getComputedStyle(el).backgroundImage;
   if (!bg || bg === 'none') return '';
@@ -42,7 +83,7 @@ export class ImageDetector {
           if (
             m.attributeName === 'src' || m.attributeName === 'srcset' ||
             m.attributeName === 'style' || m.attributeName === 'class' ||
-            m.attributeName === 'data-src'
+            (m.attributeName && LAZY_ATTRS.includes(m.attributeName))
           ) {
             this.queue(m.target);
           }
@@ -66,7 +107,7 @@ export class ImageDetector {
     this.observer?.disconnect();
     this.observer?.observe(body, {
       childList: true, subtree: true, attributes: true,
-      attributeFilter: ['src', 'srcset', 'style', 'class', 'data-src'],
+      attributeFilter: ['src', 'srcset', 'style', 'class', ...LAZY_ATTRS],
     });
     this.scan(body);
   }
@@ -115,9 +156,12 @@ export class ImageDetector {
     const considerImg = (raw: Element) => {
       const el = raw as HTMLImageElement;
       if (el.closest('[data-koma-ui]')) return;
-      const src = el.currentSrc || el.src || el.dataset.src || '';
-      const w = el.naturalWidth || el.clientWidth;
-      const h = el.naturalHeight || el.clientHeight;
+      const { src, placeholder } = resolveImgSrc(el);
+      // Placeholder bitmaps have meaningless natural size; use the display
+      // box so scoring can still admit the (lazy) candidate. When the real
+      // bitmap loads, watchLoad re-considers and refreshes the dimensions.
+      const w = placeholder ? el.clientWidth : el.naturalWidth || el.clientWidth;
+      const h = placeholder ? el.clientHeight : el.naturalHeight || el.clientHeight;
       consider(el, 'img', src, w, h, '');
       this.watchLoad(el, considerImg);
     };

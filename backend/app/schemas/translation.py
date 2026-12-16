@@ -24,6 +24,9 @@ class TranslatedLine(BaseModel):
     source_text: str
     translated_text: str
     provider: str
+    # "ok" | "failed" (original text kept) | "empty" (no OCR text).
+    status: str = "ok"
+    target_lang: str | None = None
     edited: bool = False
 
 

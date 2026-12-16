@@ -525,6 +525,7 @@ def _build_groups(
                 "orientation": region.get("orientation") or "horizontal",
                 "translated_parts": [],
                 "original_parts": [],
+                "translation_statuses": [],
             }
             groups[key] = group
         group["regions"].append(region)
@@ -546,6 +547,9 @@ def _build_groups(
                 original_parts.append(original)
             if translated:
                 translated_parts.append(translated)
+            line_status = (line or {}).get("status")
+            if line_status:
+                group["translation_statuses"].append(str(line_status))
         if not translated_parts:
             continue
         result.append(
@@ -564,6 +568,13 @@ def _build_groups(
                         if region.get("confidence") is not None
                     ),
                     default=None,
+                ),
+                # Worst member status wins (e.g. one failed region in a bubble).
+                "translation_status": (
+                    "failed" if "failed" in group["translation_statuses"]
+                    else "ok" if "ok" in group["translation_statuses"]
+                    else "empty" if group["translation_statuses"]
+                    else None
                 ),
             }
         )
@@ -602,6 +613,10 @@ def _merge_overlaps(groups: list[dict[str, Any]]) -> list[dict[str, Any]]:
                     for text in (first["original_text"], second["original_text"])
                     if text
                 )
+                if "failed" in (first.get("translation_status"), second.get("translation_status")):
+                    first["translation_status"] = "failed"
+                elif first.get("translation_status") is None:
+                    first["translation_status"] = second.get("translation_status")
                 first["confidence"] = min(
                     value
                     for value in (first.get("confidence"), second.get("confidence"))
@@ -766,6 +781,7 @@ def build_translation_overlay(
                 },
                 "direction": direction,
                 "confidence": group.get("confidence"),
+                "translation_status": group.get("translation_status"),
             }
         )
 

@@ -34,11 +34,13 @@ export function scoreImage(s: ScoreInput): number {
   if (REJECT_WORDS.some((w) => text.includes(w))) return -Infinity;
 
   let score = 0;
-  // Size gates: comic pages are large; UI chrome is not.
-  if (width < 280) return -Infinity;
-  if (height < 280) return -Infinity;
-  if (area < 120_000) return -Infinity;
-  score += Math.min(40, area / 25_000);
+  // Size gates: deliberately permissive (small valid pages exist on some
+  // readers) — aspect/word context below does the real filtering, and the
+  // user always has manual selection/screenshot for odd cases.
+  if (width < 180) return -Infinity;
+  if (height < 180) return -Infinity;
+  if (area < 50_000) return -Infinity;
+  score += Math.min(40, area / 10_000);
 
   // Plausible comic geometry: portrait page or very tall strip.
   if (aspect >= 1.15 && aspect <= 2.2) score += 25; // typical page
@@ -50,4 +52,4 @@ export function scoreImage(s: ScoreInput): number {
   return score;
 }
 
-export const MIN_SCORE = 30;
+export const MIN_SCORE = 25;

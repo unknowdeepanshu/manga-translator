@@ -35,8 +35,18 @@ async function handle(req: BackgroundRequest): Promise<BackgroundResponse> {
       if (!tab?.id) throw new Error('No active tab to capture.');
       // The full visible-tab screenshot stays inside the extension: the
       // content script crops the element's visible area before any upload.
-      const dataUrl = await chrome.tabs.captureVisibleTab(tab.windowId!, { format: 'jpeg', quality: 90 });
-      return { ok: true, dataUrl };
+      try {
+        const dataUrl = await chrome.tabs.captureVisibleTab(tab.windowId!, { format: 'jpeg', quality: 90 });
+        return { ok: true, dataUrl };
+      } catch (e) {
+        // Chrome blocks capture on some pages (Web Store, chrome://, some
+        // permission-restricted tabs). Surface that plainly; never bypass.
+        throw new Error(
+          `Screenshot capture is blocked in this tab by Chrome (activeTab/capture restriction). ` +
+          `Open the chapter in a normal tab and retry. (${e instanceof Error ? e.message : String(e)})`,
+          { cause: e },
+        );
+      }
     }
     case 'koma:download': {
       const id = await chrome.downloads.download({ url: req.dataUrl, filename: req.filename, saveAs: true });
@@ -80,23 +90,21 @@ function base64ToBytes(b64: string): ArrayBuffer {
 }
 
 async function fetchImageBlob(url: string): Promise<Blob> {
-  for (const credentials of ['include', 'omit'] as RequestCredentials[]) {
-    try {
-      const res = await fetch(url, { credentials, referrerPolicy: 'no-referrer' });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const len = Number(res.headers.get('content-length') ?? 0);
-      if (len > MAX_BYTES) throw new Error('Image exceeds 25 MB limit.');
-      // Content-Length is often absent (chunked/gzip): enforce the same cap
-      // on the streamed body instead of buffering an unbounded blob first.
-      const blob = await readBlobLimited(res, MAX_BYTES);
-      const type = blob.type || res.headers.get('content-type') || '';
-      if (!type.startsWith('image/')) throw new Error(`Not an image (${type || 'unknown'}).`);
-      return blob;
-    } catch (e) {
-      if (credentials === 'omit') throw e;
-    }
-  }
-  throw new Error('Fetch failed.');
+  // Exactly one request per extraction (no credential-mode retry against
+  // the site). `include` lets same-site chapter images load as the browser
+  // would; host_permissions make the response readable. Failures (HTTP
+  // errors, non-image bodies, oversize) propagate to the caller's clear
+  // aggregated error — access controls are never bypassed or spoofed.
+  const res = await fetch(url, { credentials: 'include', referrerPolicy: 'no-referrer' });
+  if (!res.ok) throw new Error(`HTTP ${res.status} fetching image`);
+  const len = Number(res.headers.get('content-length') ?? 0);
+  if (len > MAX_BYTES) throw new Error('Image exceeds 25 MB limit.');
+  // Content-Length is often absent (chunked/gzip): enforce the same cap
+  // on the streamed body instead of buffering an unbounded blob first.
+  const blob = await readBlobLimited(res, MAX_BYTES);
+  const type = blob.type || res.headers.get('content-type') || '';
+  if (!type.startsWith('image/')) throw new Error(`Not an image (${type || 'unknown'}).`);
+  return blob;
 }
 
 function blobToDataUrl(blob: Blob): Promise<string> {

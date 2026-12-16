@@ -1,6 +1,6 @@
 # Agent.md — Koma Manga Translation System
 
-**Generated from code inspection on December 2026.** This document extracts the actual implementation state of all three Koma applications. See the "Final report" section for a summary of changes and test results.
+**Generated from code inspection on December 2026; revised 2026-12-16** (toggle Text Editor, Deep Translator provider, bounded job pool + restart recovery, extraction hardening). This document extracts the actual implementation state of all three Koma applications. See the "Final report" section for the original change summary and Section I for the December 16 revision.
 
 ---
 
@@ -22,7 +22,7 @@ Koma is a manga/manhwa/manhua translation system that enables users to select co
 - **Extension → Website**: The extension can proxy requests through the website's Next.js server, but the primary path is extension → FastAPI backend directly.
 - **Extension → Backend**: Uses `services/translation-api.ts` with bearer-token auth (`Authorization: Bearer <access token>`). API base is configured via `api-config.ts` (default `http://127.0.0.1:8001/api/v1`), overridable per-session via `chrome.storage.local`. All extension API calls go through `backend-fetch.ts`, which routes page-context fetches through the extension background worker (`koma:api-request` message type) because the page origin is rejected by the backend's CORS policy; background-context fetches use the `chrome-extension://` origin directly.
 - **Website → Backend**: The Next.js website proxies requests to the same FastAPI backend using authenticated cookies (`koma_access`, `koma_refresh`). See `website/lib/backend.ts` for the authenticated fetch helpers (`backendAuthed`, `backendAuthedForm`, `backendAuthedBytes`). The website routes: `POST /api/translate` (multipart upload → job creation), `GET /api/translate?jobId=...` (status polling), `GET /api/translate?jobId=...&imageId=...&result=1` (result image bytes).
-- **Backend → Translation provider**: The backend (`translation_service.py`) supports three providers: `groq` (requires `GROQ_API_KEY`), `libre` (requires `LIBRETRANSLATE_URL` + API key), `openai` (requires `OPENAI_API_KEY`). Default was `"mock"`; now `"groq"`. The provider key is read from environment variables **never** sent to the frontend. The extension and website never see API keys.
+- **Backend → Translation provider**: The backend (`translation_service.py`) supports `groq` (requires `GROQ_API_KEY`), `libre` (requires `LIBRETRANSLATE_URL` + API key), `openai` (requires `OPENAI_API_KEY`), `deep_translator` (keyless `deep-translator` GoogleTranslator baseline), and `mock`. Default is `"groq"`. Provider selection honors `TRANSLATE_PROVIDER` with `TRANSLATION_PROVIDER` as an alias. Provider keys are read from environment variables **never** sent to the frontend. The extension and website never see API keys.
 - **Backend → Image segments**: For tall pages, the backend segments OCR into vertical overlapping tiles (`image_segments.py`, `segmented_inference.py`). Segments are full-width, overlap configurable (`IMAGE_SEGMENT_OVERLAP`, default 256px), max side limited by `MAX_PROCESSING_SIDE` (default 4000px, PaddleOCR cap). All metadata (regions, bubbles, text removal, render) is preserved in original-page coordinates.
 - **Credit/refund flow**: Credits are deducted at job creation (`COST_PER_IMAGE` per image, default 10). Unfinished images are refunded on job cancel or on job completion with failures (`refund_unfinished`). The ledger lives in SQLite (`accounts.db`). The extension and website both read credit balances from the same backend.
 
@@ -59,7 +59,7 @@ Koma is a manga/manhwa/manhua translation system that enables users to select co
    - On completion: fetches the cleaned result blob via `translationApi.fetchResultBlob(im.resultUrl)`, creates a `blob:` URL (`URL.createObjectURL`), stores it as `candidate.translatedUrl`, and calls `applyTranslation(c, translatedUrl)` which swaps the page image source.
    - Region overlays are rendered via `renderRegionOverlay` (`services/translated-display.ts`).
 
-4. **Editing translated text**: User clicks a translated region in the overlay → `koma:edit-region` custom event → `KomaRoot` opens `TextEditor` (`components/TextEditor.tsx`). Edits are CSS-only: `imageStore.patch` updates region fields, `renderRegionOverlay` re-renders the overlay. No OCR/removal/translation re-run.
+4. **Editing translated text**: After translated images exist, the left panel shows a **Text Editor toggle button**. Clicking it opens a right-side editor panel beside the workspace (state in `editorStore`); clicking again closes it and the workspace re-expands. Clicking a region on the page/preview dispatches `koma:edit-region`/`koma:select-region` and selects it; regions can also be **dragged** (`koma:move-region`, committed as natural-image-pixel offsets). Font family is always global (all images); other typography applies per scope (All Text vs Selected Text) held in `editorStore`. Edits are CSS-only: `imageStore.patch` updates region fields, `renderRegionOverlay` re-renders the overlay. No OCR/removal/translation re-run. If translated results are cleared, the editor auto-closes and its button hides.
 
 5. **Large preview**: User clicks "View" on an image card → `OverlayViewer` component opens a modal with the full-resolution translated image (`candidate.translatedUrl` or `candidate.src`) and region overlays. Close via button, Escape key, or backdrop click.
 
@@ -82,8 +82,9 @@ koma/
     ImagePreview.tsx Image cards in the panel
     ImageSelectionPanel.tsx Panel with grid of images, controls, editor
     OverlayViewer.tsx  Large preview modal
-    TextEditor.tsx     Inline text styling editor
-    KomaRoot.tsx       Root React component, state management, panel/launcher layout
+    TextEditor.tsx     Right-side toggle text editor (scope + global font, drag/reset)
+    KomaRoot.tsx       Root React component, state management, panel/launcher layout, editor scope/global-font handlers
+    (scripts/check-*.mjs Node regression checks: overlay geometry, limited blob, text-editor store, image detection)
     FloatingLauncher.tsx Launcher button on pages
     ScreenshotOverlay.tsx Mark/screenshot capture UI
     ui.tsx             KButton, KomaLogo, shared styles
@@ -103,6 +104,7 @@ koma/
     translated-display.ts  Render region CSS overlays over page images
   stores/
     image-store.ts         Single source of truth for detected/selected images
+    editor-store.ts        Text-editor state: visibility, scope, global font family, selected region, active candidate, backend-default snapshots for reset
     auth-store.ts          User auth state (signed-in, tokens)
     popup-store.ts         Floating launcher enable/disable
     translation-store.ts   Panel step state (images/settings/processing)
@@ -114,6 +116,8 @@ koma/
   utils/
     image-scoring.ts       Image quality scoring (used by detector)
     image-validation.ts    Blob validation, file type checks
+    overlay-geometry.ts    Pure-coordinate overlap adjustment for region overlays
+    limited-blob.ts        Streamed response size limiting (25 MB cap without Content-Length)
   wxt.config.ts          Vite + Tailwind config, manifest v3
   types/messages.ts        Message protocol between content/background/popup
 ```
@@ -130,7 +134,7 @@ koma/
   - `permissions: ['storage', 'activeTab', 'downloads']`
   - `host_permissions: ['<all_urls>']`
   - `web_accessible_resources: [{ resources: ['icons/*.png'], matches: ['<all_urls>'] }]`
-- **Background service worker**: `koma/entrypoints/background.ts`. Handles `koma:fetch-image` (fetch via credentials `include`/`omit`), `koma:capture-visible` (screenshot), `koma:download` (system `chrome.downloads.download`), `koma:api-request` (relay fetch from content script).
+- **Background service worker**: `koma/entrypoints/background.ts`. Handles `koma:fetch-image` (single-attempt fetch, credentials `include`), `koma:capture-visible` (screenshot via `chrome.tabs.captureVisibleTab`, permission errors surfaced plainly), `koma:download` (system `chrome.downloads.download`), `koma:api-request` (relay fetch from content script).
 - **Content script**: `koma/entrypoints/content.tsx`. Injects Koma UI into pages via shadow DOM anchored at `document.documentElement`. Uses `createShadowRootUi` with `isolateEvents: true`. The root host has `pointer-events:none!important` and `z-index:2147483647!important` but is zero-size and position:fixed, so it only captures events for its own fixed children (launcher/panel/overlay).
 
 ### Content scripts
@@ -150,15 +154,16 @@ koma/
 
 ### Popup or floating toolbar
 - **Floating launcher**: `FloatingLauncher.tsx` — always-visible button (`koma-root` `pointer-events:none` wrapper). Toggling it opens/closes the panel. Drag-able together with the panel.
-- **Image selection panel**: `ImageSelectionPanel.tsx` — fixed panel (`360px` wide, `80vh` max height) with grid of detected images, settings, progress, and translation controls. Positioned relative to the launcher.
+- **Image selection panel**: `ImageSelectionPanel.tsx` — fixed panel, `360px` wide for the left workspace (`80vh` max height; `680px` total when the Text Editor panel is open beside it, left pane full-width again when closed) with grid of detected images, settings, progress, translation controls, and (only after translated images exist) a Text Editor toggle button. Positioned relative to the launcher; `KomaRoot` accounts for the total width in placement/drag bounds.
 - **Popup**: `popup/App.tsx` — separate window/panel for account management, not attached to a page.
 
 ### Manga image detection
-- Runs in the content script via `ImageDetector` service (`koma/services/image-detector.ts`).
-- Observes `document.body` with PaddleOCR-backed text detection.
-- Results stored in `imageStore` as `CandidateRecord` objects with `kind`, `src`, `naturalWidth`, `naturalHeight`, `regions` (TextRegion[]).
+- Runs in the content script via `ImageDetector` service (`koma/services/image-detector.ts`). (No OCR in the extension — PaddleOCR runs on the backend.)
+- Observes `document.body` (MutationObserver, incremental queued scans including the mutated root itself) plus a `load` watcher per `<img>` so lazy bitmaps refresh `src`/natural size.
+- Source resolution (`resolveImgSrc`): a real loaded `currentSrc` wins; only for placeholder sources (empty/data-URI/1×1 bitmaps) does it fall back to lazy attributes (`data-src`, `data-original`, `data-lazy-src`, `data-hi-res-src`) then the largest `srcset` candidate. Placeholder candidates register display-box dimensions until the real bitmap loads.
+- Results stored in `imageStore` as `CandidateRecord` objects with `kind`, `src`, `naturalWidth`, `naturalHeight`, `regions` (TextRegion[]), deduplicated by element; insertion order = reading order on full scans.
 - `pruneDetached()` removes records whose DOM element is no longer in the document.
-- Auto-detect rescan preserves existing selections (`useImageSelection` `rescan`).
+- Auto Detect is an instant scan. **Rescan** (`useImageDetection.rescan`) additionally scrolls stepwise through the window (bounded 150 steps, stops when scroll stops advancing), waits for lazy images to load, restores the original scroll position, then rescans — existing selections are preserved.
 
 ### Manual image selection
 - User clicks images in the panel to toggle selection.
@@ -173,14 +178,14 @@ koma/
 
 ### Cross-origin image handling
 - The content script cannot `canvas.read` cross-origin images without tainting.
-- **Flow**: `extractImage` (`services/image-extractor.ts`) tries in order:
-  1. Canvas pixels (fails if tainted).
-  2. `fetchViaBackground` → service worker (`koma:fetch-image`) — the service worker has `host_permissions: ['<all_urls>']` and can fetch cross-origin.
-  3. Screenshot crop of the visible element (works for protected images if the element is visible).
+- **Flow**: `extractImage` (`services/image-extractor.ts`) — a single Chrome Extension API mechanism (no page-canvas/blob-harvesting pipelines):
+  1. `fetchViaBackground` → service worker (`koma:fetch-image`) — exactly one request per extraction (`credentials: 'include'`, streamed 25 MB cap via `readBlobLimited`, image content-type check); data/blob URLs are decoded in place with no network request. Concurrent duplicate extractions of the same candidate are deduped in-flight, and extracted width/height/MIME are recorded on the candidate record.
+  2. The existing screenshot feature (`screenshotWithScroll` via `chrome.tabs.captureVisibleTab`) for images the fetch cannot access and for `<canvas>` candidates (which have no URL): scrolls into view (triggering lazy loaders), waits for the bitmap (`waitForImageLoad`, bounded), captures one crop or stitches overlapping viewport sections for taller-than-viewport images by measured element-relative coordinates (no duplicated/dropped rows), and always restores window + ancestor-scroller positions in `finally`. Screenshot runs are serialized process-wide (they drive page scroll). Capture-permission failures are reported plainly (Chrome blocks some tabs) — access is never bypassed.
+- Every step appends a reason to an aggregated error (`fetch: … canvas: … screenshot: …`) so failures are explainable per image; failed extractions surface Retry in the panel and are never sent to the backend.
 - **Download**: `downloadOriginal` → same extraction flow → sends blob to background → `chrome.downloads.download`. The background has the `host_permissions` needed.
 
 ### Image preview and download
-- **Preview** (`ImagePreview.tsx`): shows a thumbnail derived from `c.translatedUrl` (when translated) or `c.src`. Uses `object-contain` to fit within a constrained height (`min-h-[160px]`). Removed the forced `aspect-[4/3]` that was distorting tall pages. Fallback text shows when the source is missing or errored.
+- **Preview** (`ImagePreview.tsx`): shows a thumbnail derived from `c.translatedUrl` (when translated) or `c.src`. Uses `object-contain` to fit within a constrained height (`min-h-[160px]`). Removed the forced `aspect-[4/3]` that was distorting tall pages. Fallback text shows when the source is missing or errored. When the editor is open and this candidate is its active image, the thumbnail additionally renders the shared region overlay (measured object-contain rect via `ResizeObserver`) with click-select/drag.
 - **Download** (`downloadOriginal`): extracts the original (or cleaned) blob and invokes `chrome.downloads.download` via the background worker. Uses the same extraction logic as the preview, ensuring the downloaded file matches what the user sees.
 
 ### Translation workflow
@@ -190,21 +195,25 @@ koma/
 4. When job is `done`: each image's `im.regions` (OCR regions), `im.resultUrl`, and `im.translatedUrl` (blob) are stored.
 5. `applyTranslation(c, translatedUrl)` swaps the page image source, saves `ORIGINAL_SRC` for restore.
 6. Region overlays are rendered via `renderRegionOverlay` — CSS-positioned `div`s with `pointer-events:auto` over clickable regions.
-7. User can click regions to open the TextEditor, edit font/size/color/alignment, and save (CSS-only overlay update).
+7. User can click regions to select them and open/drag in the right-side TextEditor (font family global; size/bold/italic/alignment/color scoped All vs Selected; drag to reposition; resets from captured defaults — all CSS-only overlay updates).
 
 ### State management and stores
 - **`imageStore`** (`stores/image-store.ts`): `Map<string, CandidateRecord>` keyed by ID. Emits changes via `MiniStore`. Methods: `add`, `patch`, `get`, `list`, `selected`, `useCandidates`, `useSnapshot`, `clear`, `pruneDetached`.
 - **`authStore`** (`stores/auth-store.ts`): `user`, `provider` (`'dev-backend'`), `loading`. `init`, `getAccessToken`, `signIn`, `signUp`, `signOut`, `observeExternalChanges`.
 - **`popupStore`** (`stores/popup-store.ts`): `enabled` (default true), `loaded`. `setEnabled`, `usePopupState`.
 - **`translationStore`** (`stores/translation-store.ts`): `step` (`'images'`|`'settings'`|`'processing'`), `error`, `targetLang`, `jobStatus`, `jobId`. Used by `KomaRoot` and the panel to track where the translation flow is.
+- **`editorStore`** (`stores/editor-store.ts`): Text-editor-only state — `open` (visibility), `scope` (`'all'`|`'selected'`), `globalFontFamily` (always applies to every region), `selected` region ref, `activeCandidateId`. Per-region overrides/positions stay on `TextRegion` objects in `imageStore`; backend defaults are snapshotted in the store (`captureDefaults`, overwritten per fresh job) to power reset selected/all. Pure helpers: `hasTranslatedImages`, `withGlobalFontFamily`, `resetPatchFor` (global family wins on reset).
 
 ### Text editor and translated overlay rendering
-- **TextEditor** (`components/TextEditor.tsx`) — Modal-like panel with:
-  - Text area, font size ↑/↓, font family select, text alignment (left/center/right), color picker, line height, position offsets (X/Y), show/hide region, reset styling, save.
-  - **Never** re-runs OCR, text removal, or translation. Edits are applied locally: `imageStore.patch` updates the region's fields, then `renderRegionOverlay(c)` re-renders the overlay CSS.
-  - Saves region edits via `applyRegionEdit` (`KomaRoot.tsx` line 197-204): updates the region in `imageStore`, calls `renderRegionOverlay(c)` — no backend call.
-- **`renderRegionOverlay`** (`services/translated-display.ts`) — Creates a `div` overlay over the image with region text as `div`s inside. Each region `div` has `pointer-events:auto`, `cursor:pointer`, and on-click dispatches `koma:edit-region` custom event. The overlay has `pointer-events:none` and `user-select:none` (recently added) to prevent blocking page interaction and browser toolbars.
-- **`cssForRegion`** — Generates inline CSS for position, size, font, writing mode, etc., from backend region metadata.
+- **TextEditor** (`components/TextEditor.tsx`) — Right-side panel (not a modal) rendered by `ImageSelectionPanel` only when `editorStore.open && hasTranslatedImages(candidates)`:
+  - Scope control (All Text / Selected Text, labelled with the active scope), global font-family select (web-safe list; never scope-limited), image + text-region pickers, translated-text textarea (selected region only), font size A−/A+, **Bold**, **Italic**, alignment, color, line height, position nudges + **Reset position**, show/hide region, **Reset selected text**, **Reset all text**. When nothing is selected it shows instructions (click a region on the image or use the pickers; drag to move; or use All Text).
+  - Values are derived directly from store snapshots (no local draft), so closing/reopening preserves settings. Typography changes go through `KomaRoot.handleTypography` (scope-resolved); font family through `handleFontFamilyChange` (every region of every candidate, preserving per-region size/position/alignment); text/position/hide through `applyRegionEdit`.
+  - **Never** re-runs OCR, text removal, or translation. Edits are CSS-only via `imageStore.patch` + `renderRegionOverlay(c)` — no backend call.
+  - Reset uses defaults captured in `editorStore` when a job assigns regions (`useTranslation`); reset re-applies the current global font family.
+- **Dragging**: Page overlays (`renderRegionOverlay`), `OverlayViewer`, and the active thumbnail in `ImagePreview` (measured object-contain rect) all support drag-to-move. Pointerdown selects (purple outline via `highlightSelectedRegion` on the page, props on React surfaces); movement >3px drags locally; the offset is committed once on pointerup as natural-image pixels (`deltaDisplay / imageScale`), so positions are image-relative and survive resize/zoom/DPR and font changes. Page drags dispatch `koma:select-region` / `koma:move-region`; clicks dispatch `koma:edit-region` and open the editor.
+- **`regionPlacements()`** (`services/translated-display.ts`) — Shared placements (layout + `adjustForOverlap` from `utils/overlay-geometry.ts`) for the React surfaces; the page overlay keeps its equivalent inline loop exercised by `scripts/check-overlay-and-blob.mjs`.
+- **`renderRegionOverlay`** (`services/translated-display.ts`) — Creates a `div` overlay over the image with region text as `div`s inside, `pointer-events:auto`, `cursor:grab`, selected-region outline baked in at render time. The overlay has `pointer-events:none` and `user-select:none` to prevent blocking page interaction and browser toolbars.
+- **`cssForRegion`** — Generates inline CSS for position, size, font family/weight/style, writing mode, etc., from backend region metadata.
 
 ### API service files
 - **`services/translation-api.ts`** — `ApiError`, `request`, `mapJob`, `translationApi.{me,getBalance,createJob,getJob,cancelJob,retryJob,history,devTopUp}`. All calls use bearer token from `authService`. Timeout 300s. Retries on 401 with refresh.
@@ -212,7 +221,7 @@ koma/
 - **`services/credit-service.ts`** — `getBalance`, `ensureCredits`, `topup` (dev only).
 - **`services/auth-service.ts`** — JWT auth against `/auth/login`, `/auth/register`, `/auth/refresh`, `/auth/logout`. Tokens stored in `chrome.storage.local` under `koma:dev-session`.
 - **`services/api-config.ts`** — `getApiBase` (storage + `VITE_KOMA_API_URL` env), `setApiBase`, `backendOrigin`, `resolveBackendUrl`.
-- **`services/image-extractor.ts`** — `extractImage` (canvas / background fetch / screenshot), `downloadOriginal`, `canvasToBlob`, `screenshotWithScroll`.
+- **`services/image-extractor.ts`** — `extractImage` (single background-fetch mechanism + existing serialized screenshot feature; in-flight dedupe; extracted dims/MIME recorded), `downloadOriginal`, `screenshotWithScroll`.
 - **`services/translated-display.ts`** — `applyTranslation`, `setShowingOriginal`, `renderRegionOverlay`, `cssForRegion`, `cssFontFamily`, `imageForOverlay`, `wrapImage`, `removeOverlay`. Handles page image swapping, original-source retention, and CSS overlay generation.
 
 ### Environment/configuration requirements
@@ -445,15 +454,17 @@ backend/
 - Inpainted per component using OpenCV Telea or NS method. Preserves original image dimensions.
 
 ### Translation provider architecture
-- **`services/translation_service.py`** — `translate_lines(lines, source_lang, target_lang, provider, glossary, context)`.
-- Provider selection: `chosen = (provider or TRANSLATE_PROVIDER or "mock").lower()`.
+- **`services/translation_service.py`** — `translate_lines(lines, source_lang, target_lang, provider, glossary, context)` returns `(lines, provider, warnings)`; each output line carries `region_id`, `source_text`, `translated_text`, `provider`, `status` (`"ok"`/`"failed"`/`"empty"`), `target_lang`, `edited`. Status/target_lang are additive — older consumers ignore them.
+- Provider selection: `chosen = (provider or TRANSLATE_PROVIDER or "mock").strip().lower()`; `TRANSLATE_PROVIDER` falls back to the `TRANSLATION_PROVIDER` env alias in `config.py`. Deep Translator spellings (`deep-translator`, `google`, `google_translator`, …) normalize to `deep_translator`.
 - Per-provider flow:
-  - `groq`: Requires `GROQ_API_KEY`. Calls `groq.chat/completions` with a structured prompt (see `translation_service.py` lines 190–251). Raises `TranslationConfigurationError` if key missing. No fallback to mock (`fallback_to_mock=False`).
+  - `groq`: Requires `GROQ_API_KEY`. Calls `groq.chat/completions` with a structured prompt. Raises `TranslationConfigurationError` if key missing. No fallback to mock (`fallback_to_mock=False`).
   - `libre`: Requires `LIBRETRANSLATE_URL`. If URL set, calls it; if fails, falls back to mock with warning.
   - `openai`/`llm`: Requires `OPENAI_API_KEY`. Calls `chat/completions`. Falls back to mock with warning if key missing.
+  - `deep_translator`: Keyless baseline via `deep_translator.GoogleTranslator` (lazy-imported; missing library → `TranslationConfigurationError` with install hint). Per-region, in reading order, no bubble merging, no cross-bubble context. `auto` source supported; `zh → zh-CN` code mapping. Empty text skipped (`status: "empty"`); same source/target short-circuits. Long text is chunked at sentence/paragraph boundaries (`DEEP_TRANSLATOR_MAX_CHARS`, default 3000; provider limit is 5000). Each attempt runs on a single-worker executor time-boxed by `DEEP_TRANSLATOR_TIMEOUT_SECONDS` (default 15s — the library transport takes no timeout), with `DEEP_TRANSLATOR_RETRIES` (default 2) exponential-backoff retries (doubled for 429/rate-limit errors). A region that still fails keeps its **original text** with `status: "failed"` and a capped warning — the batch/job never fails for one region.
   - `mock`: Always available. `mock_translate` prefixes text with `[TARGET]` and compacts whitespace.
 - **Current default**: `TRANSLATE_PROVIDER = "groq"` (changed from `"mock"`).
 - If `GROQ_API_KEY` is not configured and provider is `groq`, the backend raises `TranslationConfigurationError` with the message `"GROQ_API_KEY is not set. Add it to backend/.env and restart the backend."` — this is a **clear configuration error**, not a silent fallback.
+- **Status propagation**: `accounts.py` `_build_regions` copies line `status` → region `translation_status` (via `region_normalization.normalized_region_metadata`, additive key); `primary_workflow._build_groups` aggregates worst-member status (`failed` > `ok` > `empty`) onto merged overlay regions. The extension maps it to `TextRegion.translationStatus`.
 
 ### Groq integration and model configuration
 - **Environment vars** (from `backend/.env` / `.env.example`):
@@ -477,8 +488,9 @@ backend/
 - **Config**: `MAX_PROCESSING_SIDE=4000`, `IMAGE_SEGMENT_OVERLAP=256` (default, configurable via env). Tests cover 900×16000, 900×8000, 1200×20000.
 
 ### Batch processing and concurrency
-- **`concurrency.py`** — `run_translation` (serialized by Paddle engine), `run_io` (thread pool).
-- **`_run_job`** (`accounts.py`) — Bounded `JOB_IMAGE_CONCURRENCY` (default 2). Each image runs the full `/process` pipeline. Failures are isolated per image; other images continue. Credits refunded once at end. Job status: `completed` (all success), `completed_with_errors` (some non-critical stage failed), `failed` (critical error), `cancelled` (user cancelled).
+- **`concurrency.py`** — `run_translation` (serialized by Paddle engine, `TRANSLATION_TIMEOUT_SECONDS`), `run_io` (thread pool), sync pipeline slots (`sync_slot`/`ocr_sync_slot`/`inpaint_sync_slot` — threading semaphores so sync `/process` and async primary callers share ONE OCR/inpaint limit), and the shared bounded job pool (`submit_job`/`_get_job_pool`/`job_queue_status`, `JOB_MAX_CONCURRENT_JOBS` workers; submissions beyond that queue).
+- **`_run_job`** (`accounts.py`) — Submitted onto the shared job pool (not a per-job daemon thread). Bounded `JOB_IMAGE_CONCURRENCY` (default 2) images per job. Each image runs the full `/process` pipeline. Failures are isolated per image; other images continue. Credits refunded once at end (ledger-guarded). Job status: `completed` (all success), `completed_with_errors` (some non-critical stage failed), `failed` (critical error), `cancelled` (user cancelled).
+- **Restart recovery**: `recover_pending_jobs()` (`accounts.py`, called from `main.py` lifespan, failure-isolated) resubmits jobs left `queued`/`processing` by a previous process via `account_store.list_recoverable_jobs()` — charges stand (ledger row exists), already-done images are skipped by the runner, and the once-only refund guard prevents double refunds.
 - **Per-image diagnostics** (`_build_diagnostics`): distinguishes `not_run`, `zero_detections`, `failed`, `detected`. Reports `partial` flag if non-critical stages (bubbles, panels, text_removal) had errors.
 - **Segmented inference concurrency**: `IMAGE_SEGMENT_CONCURRENCY=1` (OCR is CPU-serialized).
 
@@ -487,6 +499,7 @@ backend/
   - Tables: `users`, `credit_ledger`, `refresh_tokens`, `jobs`, `job_images`.
   - `job_images` stores per-image: `id`, `job_id`, `idx`, `backend_image_id`, `status`, `progress`, `error`, `regions_json`, `diagnostics_json`, `result_path`.
   - `refund_unfinished(job_id)` — counts done vs total, refunds `(total - done) * cost_per_image` once (guarded by `credit_ledger` check).
+  - `list_recoverable_jobs(limit=100)` — job IDs left `queued`/`processing` after a restart, for `recover_pending_jobs()` resubmission on the bounded pool.
 - **Job statuses**: `queued` → `processing` → `ocr` → `bubbles` → `panels` → `translation` → `text_removal` → `render` → `done`/`completed_with_errors`/`failed`/`cancelled`.
 - **`_STAGE_NAMES`** and **`_CRITICAL_JOB_STAGES`** (`accounts.py`) — `ocr`, `translation`, `render` must all succeed for `completed`; non-critical errors (bubbles, panels, text_removal) make `completed_with_errors`.
 
@@ -497,7 +510,7 @@ backend/
 - **Concurrency safety**: `threading.Lock` around DB writes, `_cancelled: set[str]` for cancel propagation, `ALLOW_DEV_CREDIT_TOPUP` gate.
 
 ### Dependencies (`requirements.txt` key packages)
-- fastapi, uvicorn, httpx, pandas, PaddleOCR==3.7.0, PaddleGAN, Pillow, numpy, python-multipart, pytest>=8.
+- fastapi, uvicorn, httpx, deep-translator>=1.11,<2 (Deep Translator provider; lazy-imported at call time), pandas, PaddleOCR==3.7.0, PaddleGAN, Pillow, numpy, python-multipart, pytest>=8.
 - Optional: `groq` Python client (not directly used; the backend makes raw HTTP calls to the Groq REST API), `libretranslate`, `openai`.
 
 ### How to run the backend
@@ -580,6 +593,11 @@ The server will be available at `http://127.0.0.1:8001/api/v1/...`. Health: `GET
 | `TILE_OVERLAP` | Backend | Legacy tile overlap | Optional, default `200` | `200` |
 | `MAX_IMAGE_LONG_EDGE` | Backend | Max long edge passed to OCR | Optional, default `4096` | `4096` |
 | `JOB_IMAGE_CONCURRENCY` | Backend | Max images from one job run in parallel | Optional, default `2` | `2` |
+| `JOB_MAX_CONCURRENT_JOBS` | Backend | Max translation jobs running at once across all users (shared bounded pool; excess queue) | Optional, default `2` | `2` |
+| `TRANSLATION_PROVIDER` | Backend | Alias for `TRANSLATE_PROVIDER`, used only when `TRANSLATE_PROVIDER` is unset (e.g. `deep_translator`) | Optional | `deep_translator` |
+| `DEEP_TRANSLATOR_TIMEOUT_SECONDS` | Backend | Per-attempt Deep Translator call timeout (enforced via worker thread; library transport has none) | Optional, default `15` | `15` |
+| `DEEP_TRANSLATOR_RETRIES` | Backend | Extra Deep Translator attempts per chunk after the first failure (exponential backoff, doubled on rate limits) | Optional, default `2` | `2` |
+| `DEEP_TRANSLATOR_MAX_CHARS` | Backend | Max chars per Deep Translator request (provider hard limit 5000); longer dialogue is chunked at sentence boundaries | Optional, default `3000` | `3000` |
 | `IMAGE_SEGMENT_CONCURRENCY` | Backend | Segment worker concurrency (OCR serialized) | Optional, default `1` | `1` |
 | `AUTH_SECRET` / `KOMA_DEV_SECRET` | Backend | JWT access token signing secret | Required for production; dev default `dev-only-change-me` | `...` |
 | `ACCOUNTS_DB_PATH` | Backend | SQLite path for accounts/credits/jobs | Optional, default `./data/accounts.db` | `./data/accounts.db` |
@@ -620,7 +638,7 @@ cd backend
 The API is at `http://127.0.0.1:8001/api/v1/...`.
 
 ### Run tests
-- `cd backend && .\.venv\Scripts\python.exe -m pytest -q` — runs all 140 tests (verified passing after changes).
+- `cd backend && .\.venv\Scripts\python.exe -m pytest -q` — runs all 154 tests (verified passing after the December 16 revision).
 - `cd backend && .\.venv\Scripts\python.exe -m pytest tests/test_translation.py -q` — translation provider tests.
 - `cd backend && .\.venv\Scripts\python.exe -m pytest tests/test_job_pipeline_integrity.py -q` — job pipeline integrity tests (A–E).
 - `cd backend && .\.venv\Scripts\python.exe -m pytest tests/test_accounts_jobs.py -q` — job account tests.
@@ -631,6 +649,7 @@ The API is at `http://127.0.0.1:8001/api/v1/...`.
 |---|---|
 | Extension | `cd koma && pnpm wxt build` — produces CRX in `.output/chrome-mv3`. |
 | Extension typecheck | `cd koma && pnpm typecheck` — `tsc --noEmit` (exit 0 verified). |
+| Extension regression checks | `cd koma && node scripts/check-overlay-and-blob.mjs && node scripts/check-text-editor.mjs && node scripts/check-image-detection.mjs` — all PASS (no test runner in the package; plain Node + local TypeScript devDep). On Windows PowerShell use `npm.cmd` if `npm.ps1` is blocked by execution policy. |
 | Website | `cd website && npm run build` — production Next.js build. |
 | Backend | `cd backend && .\.venv\Scripts\python.exe -m pytest` — test suite. |
 
@@ -651,9 +670,12 @@ The API is at `http://127.0.0.1:8001/api/v1/...`.
 - **35-image batch with isolation**: Bounded `JOB_IMAGE_CONCURRENCY=2`, per-image failure isolation, order preservation, refund of unfinished images. (Verified via `test_job_pipeline_integrity.py` test D.)
 - **Per-image diagnostics**: Distinguishes `not_run`/`zero_detections`/`failed`/`detected` + `partial` flag + `errors[]` + `warnings[]`. (Verified via `test_job_pipeline_integrity.py` tests + `_build_diagnostics`.)
 - **koma TSC + WXT build**: `tsc --noEmit` exit 0; `wxt build` produces valid MV3 CRX.
+- **Toggle Text Editor + global typography (2026-12-16)**: Right-side editor panel toggled from the left workspace, button gated on translated-image availability and auto-closed when results clear; All/Selected scopes; global font family; Bold/Italic; drag-to-move on page/preview/thumbnail with image-relative offsets; reset selected/all/position from captured defaults. Verified by `scripts/check-text-editor.mjs` + typecheck/build. Live browser drag smoke test still recommended.
+- **Deep Translator provider (2026-12-16)**: Keyless `deep_translator` provider (`TRANSLATE_PROVIDER=deep_translator`, alias `TRANSLATION_PROVIDER`): per-region in reading order, auto source, chunking, bounded-timeout retries with backoff, per-region `status` with original text preserved on failure, propagated as `translation_status` to job/primary regions. 10 mocked unit tests pass; **live Google calls from the dev network returned persistent 429 rate-limit errors** (failure path verified live; success path needs retest from an unblocked network).
+- **Bounded job pool + restart recovery (2026-12-16)**: Shared `JOB_MAX_CONCURRENT_JOBS` pool (excess jobs queue), sync OCR/inpaint slots shared between sync and async pipelines, and `recover_pending_jobs()` resubmitting jobs left pending by a previous process without double-charge/double-refund. Covered by `backend/tests/test_job_reliability.py` + full suite (154 passed).
 
 ### Partially implemented
-- **Groq production readiness**: Default provider is `groq`; requires `GROQ_API_KEY` in `.env`. If the key is missing, translations fail with a clear error. No real Groq API call was made during test suite run (mock test infrastructure). Verified that the code path works via `test_translate_lines_uses_groq_chat_completions` with monkeypatched httpx Client.
+- **Groq production readiness**: Default provider is `groq`; requires `GROQ_API_KEY` in `.env`. If the key is missing, translations fail with a clear error. The code path is covered by `test_translate_lines_uses_groq_chat_completions` (monkeypatched httpx), and a **live Groq call was verified 2026-12-16** (ja→en returned real translated text) when a key was configured in `backend/.env`.
 - **Real end-to-end 900×8000 pipeline**: Ran successfully with cached PaddleOCR models (manual test `_manual_tall_e2e.py`). Produced 3 segments, 265 OCR regions, 33 bubbles, `removed.png`/`final.png` both 900×8000, all metadata keys present. Not part of the regular pytest suite (requires cached models).
 
 ### Not implemented / missing
@@ -664,10 +686,37 @@ The API is at `http://127.0.0.1:8001/api/v1/...`.
 - **CORS for all origins**: The backend CORS config allows `chrome-extension://.*` and a whitelist of web origins. Deployments must update `CORS_ALLOW_ORIGINS` to include production extension URLs and website domains.
 
 ### Needs testing
-- **Real Groq API integration**: The code path is verified (tests monkeypatch the HTTP client), but an actual `GROQ_API_KEY` + live request was not executed in this session. To verify: set `GROQ_API_KEY` in `backend/.env`, restart the backend, and call `POST /api/v1/translate` with a valid image job — should return Groq-translated text.
-- **Website + extension + backend integration**: Full three-way run (extension on a page, website dashboard, backend running) was not executed. The components are designed to work together; individual pieces have been verified.
+- **Real Groq API integration**: Verified live 2026-12-16 (ja→en returned actual Groq text, not mock). Re-verify after any provider refactor with a `TRANSLATE_PROVIDER=groq` job.
+- **Deep Translator live success**: Mocked tests pass, but live Google calls from the dev network persistently returned 429 (rate limited). Retest ja/ko/zh→en from an unblocked network; consider the library's `translate_batch` if per-region calls rate-limit on large chapters.
+- **Live browser extraction matrix**: Extension extraction improvements (lazy `srcset`/attribute resolution, load-wait, scroll-through Rescan, stitched tall screenshots) are covered by `scripts/check-image-detection.mjs` and existing code paths, but were not exercised in a live browser against real authorized reading sites in this environment (cross-origin CDN, lazy page, very tall manhwa, screenshot-only, failed-extraction retry). Run via `pnpm wxt dev` and record method/dimensions/coordinate accuracy per case.
+- **Website + extension + backend integration**: Full three-way live run (extension on a page, website dashboard, backend running) was not executed. Website `next build`, extension `wxt build`, and the backend suite (154 tests) all pass independently; the components share the same job API contract (additive `status`/`translation_status` fields only).
 - **Web tile overlap range 200–300**: The config default is 256 (within the required 200–300 range). Custom values can be set via `IMAGE_SEGMENT_OVERLAP` env var. No user interface yet to configure this at runtime.
 - **Tall page 1200×20000 with text removal + render**: Unit tests for removal/render sizing exist; the full pipeline was not stress-tested at this dimension.
+
+---
+
+## I. Revision update — 2026-12-16 (toggle editor, Deep Translator, job-pool reliability, extraction hardening)
+
+This revision supersedes the test counts and provider/editor descriptions in the original Final report below (140 backend tests → **154**).
+
+### Extension (`koma/`)
+- **Toggle-based right-side Text Editor**: hidden initially; button in the left panel appears only when `hasTranslatedImages(candidates)` (any `translatedUrl`); toggling widens the fixed panel 360px → 680px with the workspace intact beside the editor (no modal). Closing restores full-width workspace. `KomaRoot` placement/drag bounds use total width. Clearing results (store clear/prune/re-translation) closes the editor, hides the button, and clears the selection via sync effects in `KomaRoot`; settings survive close/reopen because state lives in `editorStore`.
+- **Scopes & global font**: `editorStore.scope` — All Text applies size/weight/style/alignment/color/line-height to every region of every translated candidate (`handleTypography` → `applyToRegions`); Selected Text applies only to `editorStore.selected`. Font family (`editorStore.globalFontFamily`) bypasses scope (`handleFontFamilyChange` → `withGlobalFontFamily` on all candidates, preserving per-region size/position/alignment) and is stamped onto newly assigned regions in `useTranslation`.
+- **Bold/Italic**: `TextRegion.fontWeight/fontStyle`, emitted by `cssForRegion`, mapped from backend `font_weight/font_style` in `useTranslation`.
+- **Draggable positions**: page overlay, `OverlayViewer`, and active `ImagePreview` thumbnail; offsets stored as natural-image pixels (existing `offsetX/Y` semantics — image-relative, resize/zoom/DPR-proof). Events: `koma:select-region`, `koma:move-region` (+ existing `koma:edit-region` for click-to-open).
+- **Resets**: defaults captured per region on job assignment (`editorStore.captureDefaults(..., overwrite=true)` in `useTranslation`); Reset selected/all restore them (global family re-applied), Reset position zeroes offsets. No backend calls.
+- **Extraction hardening**: `resolveImgSrc` (placeholder-aware lazy/`srcset` resolution), lazy attribute MutationObserver coverage, `waitForImageLoad` before screenshot fallback, scroll-through **Rescan** with scroll restoration (`useImageDetection`). Extraction is a single background-fetch mechanism (one request, in-flight dedupe, extracted dims/MIME recorded) with the existing stitched-screenshot feature for inaccessible/canvas candidates (serialized; aggregated per-step errors) — page-canvas extraction was removed. Scoring gates relaxed (180px/50k area, `MIN_SCORE` 25) so smaller valid pages are admitted while icons/avatars/banners still fail. Regression: `scripts/check-image-detection.mjs`.
+- **Overlay geometry / blob limits**: overlap adjustment moved to pure `utils/overlay-geometry.ts` (`adjustForOverlap`/`rectsOverlap`, re-exported from `translated-display.ts`); streamed 25 MB cap in `utils/limited-blob.ts` enforced by the background fetcher. Regression: `scripts/check-overlay-and-blob.mjs` (also asserts the page overlay still passes adjusted `x, y` to `cssForRegion`).
+- Also fixed: stray trailing quote in `cssFontFamily` (now exported), region `cursor:grab`, dynamic option for non-listed global font stacks.
+
+### Backend (`backend/`)
+- **Deep Translator provider** (`deep_translator`, aliases accepted; `TRANSLATION_PROVIDER` env alias): see Section D "Translation provider architecture". New env: `DEEP_TRANSLATOR_TIMEOUT_SECONDS=15`, `DEEP_TRANSLATOR_RETRIES=2`, `DEEP_TRANSLATOR_MAX_CHARS=3000`. Dependency: `deep-translator>=1.11,<2`.
+- **Per-region translation status**: lines carry `status`/`target_lang`; job regions carry `translation_status` (additive; `TranslatedLine` schema updated).
+- **Bounded job pool + recovery**: `JOB_MAX_CONCURRENT_JOBS` (default 2) shared `ThreadPoolExecutor` in `core/concurrency.py` (`submit_job`, `job_queue_status`); jobs submit via the pool from `accounts.py`. `main.py` lifespan calls `recover_pending_jobs()` (failure-isolated). Sync OCR/inpaint slots (`ocr_sync_slot`/`inpaint_sync_slot`) unify sync/async limits in `api/ocr.py`, `api/text_removal.py`, `services/primary_workflow.py`. Tests: `tests/test_job_reliability.py`.
+- **Verification (2026-12-16)**: backend `pytest -q` **154 passed**; extension typecheck/lint(0 errors)/3 regression scripts/`wxt build` pass; website `next build` passes; Groq verified live; Deep Translator live calls 429-rate-limited from the dev network (mocked tests + live failure-path verified).
+
+### Website (`website/`)
+- No source changes needed: it proxies the same job APIs (`/api/translate`, auth, credits); additive backend fields are ignored by its client types. `website/AGENTS.md` is auto-generated Next.js agent rules (regenerated by `next dev`) — do not hand-edit it as project documentation; this root `Agent.md` is the three-application reference.
 
 ---
 
@@ -783,13 +832,13 @@ The API is at `http://127.0.0.1:8001/api/v1/...`.
 - The backend now reads `GROQ_API_KEY` from the environment. If it's absent and the provider is `groq`, `translate_lines` raises `TranslationConfigurationError("GROQ_API_KEY is not set. Add it to backend/.env and restart the backend.")` — a clear configuration error, not a silent fallback.
 - Mock translation is still available via explicit `provider="mock"` parameter in API calls or in test monkeypatches.
 - The existing test `test_translate_lines_uses_groq_chat_completions` verifies that Groq chat completions are called with the correct URL, model, and auth header when `GROQ_API_KEY` is monkeypatched and `provider="groq"` is passed.
-- All 140 backend tests pass with the new default.
+- All 140 backend tests pass with the new default. (Superseded: 154 tests pass after the 2026-12-16 revision — see Section I.)
 
 ### Location of the new `Agent.md`
 - Root-level file: `B:\manga-translator\Agent.md`
 
 ### Tests executed and their results
-- `pytest -q` (backend): **140 passed** in ~9–11s (verified before and after all changes).
+- `pytest -q` (backend): **140 passed** in ~9–11s (verified before and after all changes). (Superseded by the 2026-12-16 revision: **154 passed** — see Section I.)
 - `pytest tests/test_translation.py -q`: **6 passed** (provider mock/groq tests).
 - `pytest tests/test_job_pipeline_integrity.py -q`: **13 passed** (metadata, tiling, non-speech, 35-batch, diagnostics).
 - `pytest tests/test_image_segments.py -q`: **10 passed** (tiling expectations updated for new overlap).

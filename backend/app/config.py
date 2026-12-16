@@ -67,7 +67,13 @@ JOB_IMAGE_CONCURRENCY = max(1, _env_int("JOB_IMAGE_CONCURRENCY", 2))
 # per-job image pool), so N jobs meant N unbounded thread sets competing for
 # the same CPU/RAM. Queued jobs wait in the shared pool's queue.
 JOB_MAX_CONCURRENT_JOBS = max(1, _env_int("JOB_MAX_CONCURRENT_JOBS", 2))
-TRANSLATE_PROVIDER = os.getenv("TRANSLATE_PROVIDER", "groq")
+TRANSLATE_PROVIDER = os.getenv("TRANSLATE_PROVIDER") or os.getenv("TRANSLATION_PROVIDER", "groq")
+# Deep Translator (GoogleTranslator) baseline provider: no API key required.
+# Its transport has no timeout parameter, so each call is time-boxed in the
+# provider; retries are per chunk with exponential backoff.
+DEEP_TRANSLATOR_TIMEOUT_SECONDS = max(1.0, _env_float("DEEP_TRANSLATOR_TIMEOUT_SECONDS", 15.0))
+DEEP_TRANSLATOR_RETRIES = max(0, _env_int("DEEP_TRANSLATOR_RETRIES", 2))
+DEEP_TRANSLATOR_MAX_CHARS = max(200, _env_int("DEEP_TRANSLATOR_MAX_CHARS", 3000))
 LIBRETRANSLATE_URL = os.getenv("LIBRETRANSLATE_URL", "").rstrip("/")
 LIBRETRANSLATE_API_KEY = os.getenv("LIBRETRANSLATE_API_KEY", "")
 OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "")

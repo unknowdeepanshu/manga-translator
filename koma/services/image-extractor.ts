@@ -1,23 +1,60 @@
 import { sleep, captureVisibleRegion, intersectViewport, loadImage } from './screenshot-capture';
 import { assertUsableBlob } from '~/utils/image-validation';
 import type { BackgroundResponse } from '~/types/messages';
-import type { CandidateRecord } from '~/stores/image-store';
+import { imageStore, type CandidateRecord } from '~/stores/image-store';
 
 /**
- * Image extraction, in order of preference:
- *  1. Direct fetch via background service worker (host_permissions allow cross-origin fetch).
- *  2. Canvas pixels (when same-origin / not tainted).
- *  3. Screenshot crop of the visible area (protected / CORS-blocked images).
+ * Image extraction — a single Chrome Extension API mechanism:
+ *  1. Fetch the candidate URL through the background service worker
+ *     (`koma:fetch-image`, MV3 host_permissions). This preserves the
+ *     original bytes/dimensions and works off-screen. Data/blob URLs are
+ *     decoded in place (no network request). One request, one credentials
+ *     mode — no retry against the site.
+ *  2. The existing screenshot feature (`screenshotWithScroll`, via
+ *     `chrome.tabs.captureVisibleTab`) for images the fetch cannot access
+ *     (protected hosts, canvas-kind candidates with no URL). Serialized:
+ *     screenshots drive page scroll, so only one may run at a time.
+ * There is deliberately no page-canvas/blob-harvesting pipeline.
  * Kept separate from UI components.
  */
-export async function extractImage(candidate: CandidateRecord): Promise<Blob> {
+const inFlightExtractions = new Map<string, Promise<Blob>>();
+
+export function extractImage(candidate: CandidateRecord): Promise<Blob> {
+  const running = inFlightExtractions.get(candidate.id);
+  if (running) return running; // dedupe concurrent duplicate operations
+  const run = extractImageOnce(candidate)
+    .then(async (blob) => {
+      const info = await blobImageInfo(blob);
+      if (info) {
+        imageStore.patch(candidate.id, {
+          extractedWidth: info.width,
+          extractedHeight: info.height,
+          extractedMime: info.mime,
+        });
+      }
+      return blob;
+    })
+    .finally(() => inFlightExtractions.delete(candidate.id));
+  inFlightExtractions.set(candidate.id, run);
+  return run;
+}
+
+/** Best-effort decode of extracted dimensions/MIME for status reporting. */
+async function blobImageInfo(blob: Blob): Promise<{ width: number; height: number; mime: string } | null> {
+  try {
+    const bmp = await createImageBitmap(blob);
+    const info = { width: bmp.width, height: bmp.height, mime: blob.type };
+    bmp.close();
+    return info.width > 0 && info.height > 0 ? info : null;
+  } catch {
+    return null;
+  }
+}
+
+async function extractImageOnce(candidate: CandidateRecord): Promise<Blob> {
   const errors: string[] = [];
 
-  // --- Step 1: Direct fetch via background worker ---
-  // The background service worker (MV3 host_permissions: <all_urls>) can fetch
-  // cross-origin images that the page's content script cannot read via canvas.
-  // This is the preferred method for cross-origin CDN images, lazy-loaded images,
-  // and images outside the viewport.
+  // --- Step 1: fetch via background worker (single Chrome API mechanism) ---
   const url = candidate.src;
   if (url && !url.startsWith('data:') && !url.startsWith('blob:')) {
     try {
@@ -27,41 +64,28 @@ export async function extractImage(candidate: CandidateRecord): Promise<Blob> {
     } catch (e) {
       errors.push(`fetch: ${msg(e)}`);
     }
-  } else if (url?.startsWith('data:')) {
+  } else if (url?.startsWith('data:') || url?.startsWith('blob:')) {
     try {
       const blob = await (await fetch(url)).blob();
       assertUsableBlob(blob);
       return blob;
     } catch (e) {
-      errors.push(`data URL: ${msg(e)}`);
+      errors.push(`inline URL: ${msg(e)}`);
     }
   }
 
-  // --- Step 2: Canvas pixels (same-origin / not tainted) ---
-  if (candidate.kind === 'canvas') {
-    if (!candidate.element || !candidate.element.isConnected) {
-      errors.push('canvas: element is no longer on the page (removed or replaced); rescan detections');
-    } else {
-      try {
-        const blob = await canvasToBlob(candidate.element as HTMLCanvasElement);
-        assertUsableBlob(blob);
-        return blob;
-      } catch (e) {
-        errors.push(`canvas: ${msg(e)}`);
-      }
-    }
-  }
-
-  // --- Step 3: Screenshot fallback ---
-  // Works for protected / CORS-blocked images. Handles scrolling of the element
-  // and its parent containers, and captures in multiple sections for tall images.
+  // --- Step 2: existing screenshot feature (serialized) ---
+  // Works for protected / CORS-blocked images and <canvas> candidates (no
+  // URL to fetch). Handles scrolling and multi-section capture for tall
+  // images. If Chrome blocks capture (permissions/special pages), the
+  // aggregated error below says so plainly — no access is bypassed.
   if (!candidate.element) {
     errors.push('screenshot: this candidate has no page element to capture');
   } else if (!candidate.element.isConnected) {
     errors.push('screenshot: element is no longer on the page (removed or replaced); rescan detections');
   } else {
     try {
-      const blob = await screenshotWithScroll(candidate.element);
+      const blob = await withScreenshotLock(() => screenshotWithScroll(candidate.element as HTMLElement));
       assertUsableBlob(blob);
       return blob;
     } catch (e) {
@@ -70,6 +94,43 @@ export async function extractImage(candidate: CandidateRecord): Promise<Blob> {
   }
 
   throw new Error(`Could not extract this image. ${errors.join(' ')}`);
+}
+
+/** Screenshot capture mutates page scroll; serialize it process-wide. */
+let screenshotChain: Promise<void> = Promise.resolve();
+function withScreenshotLock<T>(fn: () => Promise<T>): Promise<T> {
+  const run = screenshotChain.then(fn);
+  screenshotChain = run.then(
+    () => undefined,
+    () => undefined,
+  );
+  return run;
+}
+
+/**
+ * Waits (bounded) for a lazy <img> to actually load its bitmap after being
+ * scrolled into view, so the screenshot fallback captures the page image
+ * rather than a placeholder. Non-images and already-loaded images return
+ * immediately; timeout is not an error — capture proceeds best-effort.
+ */
+async function waitForImageLoad(el: HTMLElement, timeoutMs = 8000): Promise<void> {
+  if (!(el instanceof HTMLImageElement)) return;
+  const unloaded =
+    !el.complete ||
+    el.naturalWidth === 0 ||
+    (el.naturalWidth <= 2 && el.clientWidth >= 280); // 1x1 lazy placeholder
+  if (!unloaded) return;
+  await new Promise<void>((resolve) => {
+    const timer = setTimeout(finish, timeoutMs);
+    function finish() {
+      clearTimeout(timer);
+      el.removeEventListener('load', finish);
+      el.removeEventListener('error', finish);
+      resolve();
+    }
+    el.addEventListener('load', finish);
+    el.addEventListener('error', finish);
+  });
 }
 
 interface SavedScroll {
@@ -116,8 +177,10 @@ async function screenshotWithScroll(el: HTMLElement): Promise<Blob> {
   };
 
   try {
+    // Scrolling into view first triggers IntersectionObserver lazy loaders.
     el.scrollIntoView({ block: 'start', inline: 'center' });
     await sleep(250);
+    await waitForImageLoad(el);
     if (!el.isConnected) throw new Error('Image element was removed from the page during capture.');
 
     const rect = el.getBoundingClientRect();
@@ -286,21 +349,6 @@ async function fetchViaBackground(url: string): Promise<Blob> {
   const blob = await (await fetch(resp.dataUrl)).blob();
   assertUsableBlob(blob);
   return blob;
-}
-
-/** Converts a canvas to a Blob. */
-function canvasToBlob(canvas: HTMLCanvasElement): Promise<Blob> {
-  return new Promise((resolve, reject) => {
-    if (!canvas) {
-      reject(new Error('Canvas element is missing (removed or replaced on the page).'));
-      return;
-    }
-    try {
-      canvas.toBlob((b) => (b ? resolve(b) : reject(new Error('Canvas is empty.'))), 'image/png');
-    } catch {
-      reject(new Error('Canvas pixels are blocked by cross-origin protection.'));
-    }
-  });
 }
 
 /** Downloads the original (or cleaned) image. */

@@ -23,6 +23,11 @@ export interface DetectedImage {
   progressLabel?: string;
   /** Blob URL of the backend-returned translated image, when done. */
   translatedUrl?: string;
+  /** Dimensions/MIME of the actually extracted bytes (may differ from the
+   *  displayed/natural size for screenshot captures). Set on extraction. */
+  extractedWidth?: number;
+  extractedHeight?: number;
+  extractedMime?: string;
   /** When true the page shows the original; otherwise the translation. */
   showingOriginal: boolean;
 }
@@ -56,6 +61,8 @@ export interface TextRegion {
   offsetY?: number;
   /** Set when the user hides this translated region. */
   hidden?: boolean;
+  /** Per-region translation outcome from the backend ("ok"/"failed"/"empty"). */
+  translationStatus?: string;
   /** Backend metadata kept for display and future edits. */
   regionType?: string;
   direction?: 'horizontal' | 'vertical';

@@ -82,12 +82,13 @@ export function ImagePreview(p: Props) {
   }, [showOverlay, naturalW, naturalH]);
   const failed = c.status === 'failed' || c.status === 'extract-error';
   const done = c.status === 'done' && c.translatedUrl;
-  // Use translatedUrl when available (same source as download), otherwise fall back to original source
+  // Priority: translated result (same source as download) > screenshot
+  // capture (the stitched image that will be submitted) > original source.
   const previewSrc = c.kind === 'canvas'
-    ? ''
+    ? c.capturedUrl ?? ''
     : done && !!c.translatedUrl
       ? c.translatedUrl
-      : c.src;
+      : c.capturedUrl ?? c.src;
 
   return (
     <div

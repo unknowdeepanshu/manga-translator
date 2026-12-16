@@ -136,8 +136,18 @@ class ImageStore extends MiniStore {
     return this.list();
   }
 
+  private prunePaused = false;
+
+  /** Pause pruning while a screenshot capture session is running: virtualized
+   *  readers remove elements mid-scroll, and deleting the candidate record
+   *  mid-capture would lose its preview/status. Resumed by the extractor. */
+  setPrunePaused(paused: boolean) {
+    this.prunePaused = paused;
+  }
+
   /** Drop records whose element left the document (called by the observer). */
   pruneDetached() {
+    if (this.prunePaused) return;
     let changed = false;
     for (const [id, rec] of this.records) {
       if (rec.element && !rec.element.isConnected) {

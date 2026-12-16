@@ -23,6 +23,9 @@ export interface DetectedImage {
   progressLabel?: string;
   /** Blob URL of the backend-returned translated image, when done. */
   translatedUrl?: string;
+  /** Object URL of the screenshot-captured image (stitched), shown as the
+   *  capture preview before translation. Revoked when replaced. */
+  capturedUrl?: string;
   /** Dimensions/MIME of the actually extracted bytes (may differ from the
    *  displayed/natural size for screenshot captures). Set on extraction. */
   extractedWidth?: number;
@@ -59,6 +62,9 @@ export interface TextRegion {
   /** Manual position adjustment in natural-image pixels. */
   offsetX?: number;
   offsetY?: number;
+  /** User-resized text-box size in natural-image pixels; unset = auto layout. */
+  resizedWidth?: number;
+  resizedHeight?: number;
   /** Set when the user hides this translated region. */
   hidden?: boolean;
   /** Per-region translation outcome from the backend ("ok"/"failed"/"empty"). */
@@ -85,5 +91,7 @@ export interface TextRegionDefaults {
   lineHeight?: number;
   offsetX?: number;
   offsetY?: number;
+  resizedWidth?: number;
+  resizedHeight?: number;
   hidden?: boolean;
 }

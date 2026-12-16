@@ -28,7 +28,17 @@ function loadTs(relPath, customRequire) {
 }
 
 const scoring = loadTs("utils/image-scoring.ts");
-const storeStub = { imageStore: { add() {}, pruneDetached() {} } };
+const storeStub = {
+  imageStore: {
+    add() {},
+    pruneDetached() {},
+    setPrunePaused() {},
+    get() {
+      return undefined;
+    },
+    patch() {},
+  },
+};
 const detectorRequire = (id) => {
   if (id === "~/stores/image-store") return storeStub;
   if (id === "~/utils/image-scoring") return scoring;
@@ -131,12 +141,101 @@ assert.deepEqual(
 
 // // --- Scoring: smaller valid pages admitted, UI chrome still rejected ---
 const { scoreImage, MIN_SCORE } = scoring;
-assert.ok(scoreImage({ width: 250, height: 350, src: 'page-3.jpg' }) >= MIN_SCORE, 'small portrait page admitted');
-assert.ok(scoreImage({ width: 800, height: 1200, src: 'page-1.jpg' }) >= MIN_SCORE, 'typical page admitted');
-assert.ok(scoreImage({ width: 300, height: 3000, src: 'strip.jpg' }) >= MIN_SCORE, 'long manhwa strip admitted');
-assert.ok(scoreImage({ width: 100, height: 100, src: 'icon.png' }) < MIN_SCORE, 'icon rejected');
-assert.ok(scoreImage({ width: 200, height: 200, alt: 'user avatar' }) < MIN_SCORE, 'avatar rejected');
-assert.ok(scoreImage({ width: 728, height: 90, src: 'banner.jpg' }) < MIN_SCORE, 'wide banner rejected');
-assert.ok(scoreImage({ width: 800, height: 450, src: 'article-hero.jpg' }) < MIN_SCORE, 'landscape article image rejected');
+assert.ok(
+  scoreImage({ width: 250, height: 350, src: "page-3.jpg" }) >= MIN_SCORE,
+  "small portrait page admitted",
+);
+assert.ok(
+  scoreImage({ width: 800, height: 1200, src: "page-1.jpg" }) >= MIN_SCORE,
+  "typical page admitted",
+);
+assert.ok(
+  scoreImage({ width: 300, height: 3000, src: "strip.jpg" }) >= MIN_SCORE,
+  "long manhwa strip admitted",
+);
+assert.ok(
+  scoreImage({ width: 100, height: 100, src: "icon.png" }) < MIN_SCORE,
+  "icon rejected",
+);
+assert.ok(
+  scoreImage({ width: 200, height: 200, alt: "user avatar" }) < MIN_SCORE,
+  "avatar rejected",
+);
+assert.ok(
+  scoreImage({ width: 728, height: 90, src: "banner.jpg" }) < MIN_SCORE,
+  "wide banner rejected",
+);
+assert.ok(
+  scoreImage({ width: 800, height: 450, src: "article-hero.jpg" }) < MIN_SCORE,
+  "landscape article image rejected",
+);
 
-console.log('image-detection resolveImgSrc + scoring regression checks: PASS');
+// --- Capture-session identity: re-created element matches, wrong page never does ---
+const extractorRequire = (id) => {
+  if (id === "~/stores/image-store") return storeStub;
+  if (id === "~/utils/image-scoring") return scoring;
+  if (id === "./image-detector")
+    return loadTs("services/image-detector.ts", detectorRequire);
+  if (id === "./screenshot-capture")
+    return loadTs("services/screenshot-capture.ts", extractorRequire);
+  if (id === "~/utils/image-validation")
+    return loadTs("utils/image-validation.ts", extractorRequire);
+  return require(id);
+};
+const { identityMatches } = loadTs("services/image-extractor.ts", extractorRequire);
+
+const expected = {
+  kind: "img",
+  src: "https://cdn.example/page-7.jpg",
+  alt: "",
+  naturalWidth: 900,
+  naturalHeight: 16000,
+  widthCss: 900,
+  heightCss: 16000,
+};
+// Same logical image re-created by a virtualized reader (new node, same identity).
+assert.equal(
+  identityMatches(expected, { ...expected }),
+  true,
+  "re-created element with same src+dims matches",
+);
+// The NEXT page must never match (would stitch unrelated pages together).
+assert.equal(
+  identityMatches(expected, { ...expected, src: "https://cdn.example/page-8.jpg" }),
+  false,
+  "next page rejected",
+);
+// Dimension change (reader re-rendered at a different size) is not a match.
+assert.equal(
+  identityMatches(expected, { ...expected, heightCss: 8000 }),
+  false,
+  "dimension-changed element rejected",
+);
+// Kind mismatch never matches.
+assert.equal(
+  identityMatches(expected, { ...expected, kind: "background" }),
+  false,
+  "kind mismatch rejected",
+);
+// Canvas: bitmap dims are the identity; CSS size may differ.
+const canvasId = {
+  kind: "canvas",
+  src: "",
+  alt: "",
+  naturalWidth: 900,
+  naturalHeight: 1200,
+  widthCss: 450,
+  heightCss: 600,
+};
+assert.equal(
+  identityMatches(canvasId, { ...canvasId, widthCss: 900, heightCss: 1200 }),
+  true,
+  "canvas matches on bitmap dims despite CSS scaling",
+);
+assert.equal(
+  identityMatches(canvasId, { ...canvasId, naturalHeight: 999 }),
+  false,
+  "canvas with different bitmap rejected",
+);
+
+console.log("image-detection resolveImgSrc + scoring regression checks: PASS");

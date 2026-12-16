@@ -8,7 +8,6 @@ export type BackgroundApiFile = {
 };
 
 export type BackgroundRequest =
-  | { type: 'koma:fetch-image'; url: string }
   | { type: 'koma:capture-visible'; rect: { x: number; y: number; width: number; height: number } }
   | { type: 'koma:download'; dataUrl: string; filename: string }
   | {

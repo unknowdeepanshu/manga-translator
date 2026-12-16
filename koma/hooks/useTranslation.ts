@@ -40,7 +40,10 @@ const IMAGE_STAGE_LABELS: Record<JobImageResult['status'], string> = {
 export function useTranslation() {
   const activeRef = useRef(false);
   const cancelledRef = useRef(false);
+  const captureAbortRef = useRef<AbortController | null>(null);
   const activeJobIdRef = useRef<string | null>(null);
+
+
 
   const start = useCallback(async (targetLang: string) => {
     if (activeRef.current) return; // prevent duplicate jobs
@@ -64,6 +67,7 @@ export function useTranslation() {
     }
 
     cancelledRef.current = false;
+    captureAbortRef.current = new AbortController();
     activeRef.current = true;
     translationStore.set({
       step: 'processing',
@@ -132,6 +136,7 @@ export function useTranslation() {
     }
 
     cancelledRef.current = false;
+    captureAbortRef.current = new AbortController();
     activeRef.current = true;
     const targetLang = translationStore.state.targetLang;
     translationStore.set({ step: 'processing', busy: true, error: undefined, jobStatus: 'processing' });
@@ -173,13 +178,15 @@ export function useTranslation() {
           if (cancelledRef.current) return;
           const c = candidates[cursor++];
           if (c.blob) { extracted.push(c); continue; }
-          imageStore.patch(c.id, { status: 'extracting', error: undefined, progressLabel: 'Extracting…' });
+          imageStore.patch(c.id, { status: 'extracting', error: undefined, progressLabel: 'Capturing…' });
           try {
-            const blob = await extractImage(c);
+            const blob = await extractImage(c, captureAbortRef.current?.signal);
             imageStore.patch(c.id, { blob, status: 'queued', progress: 0, progressLabel: 'Queued' });
             extracted.push(c);
           } catch (e) {
-            imageStore.patch(c.id, { status: 'extract-error', error: msg(e) });
+            if (!cancelledRef.current) {
+              imageStore.patch(c.id, { status: 'extract-error', error: msg(e), progressLabel: undefined });
+            }
           }
         }
       },
@@ -336,6 +343,7 @@ export function useTranslation() {
 
   const cancel = useCallback(async () => {
     cancelledRef.current = true;
+    captureAbortRef.current?.abort(); // stops in-flight screenshot capture; scroll is restored by its finally
     const jobId = activeJobIdRef.current;
     if (jobId) {
       // Backend refunds unfinished images; local state stops polling via the flag.

@@ -49,6 +49,7 @@ interface Props {
   onToggleEditor: () => void;
   onSelectRegion: (candidateId: string, regionId: string) => void;
   onMoveRegion: (candidateId: string, regionId: string, offsetX: number, offsetY: number) => void;
+  onResizeRegion: (candidateId: string, regionId: string, width: number, height: number) => void;
   onMarkRegion: (id: string) => void;
   onView: (id: string) => void;
   onCloseView: () => void;
@@ -290,6 +291,7 @@ export function ImageSelectionPanel(p: Props) {
           selectedRegionId={p.selectedRegion?.candidateId === viewing.id ? p.selectedRegion.regionId : undefined}
           onSelectRegion={(regionId) => p.onSelectRegion(viewing.id, regionId)}
           onMoveRegion={(regionId, offsetX, offsetY) => p.onMoveRegion(viewing.id, regionId, offsetX, offsetY)}
+          onResizeRegion={(regionId, width, height) => p.onResizeRegion(viewing.id, regionId, width, height)}
           onClose={p.onCloseView}
           onEditRegion={(regionId) => {
             p.onCloseView();

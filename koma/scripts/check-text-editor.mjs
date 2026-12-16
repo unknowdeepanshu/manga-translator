@@ -77,4 +77,22 @@ const panel = readFileSync(join(root, 'components/ImageSelectionPanel.tsx'), 'ut
 assert.ok(panel.includes('aria-label="Toggle Text Editor"'), 'left workspace must expose the Text Editor toggle');
 assert.ok(panel.includes('p.hasTranslated && ('), 'toggle button must be gated on translated results');
 
+// --- Screenshot-only capture: no URL-fetch/canvas extraction pipelines remain
+const extractor = readFileSync(join(root, 'services/image-extractor.ts'), 'utf8');
+assert.ok(!extractor.includes('fetchViaBackground'), 'extraction must not fetch image URLs');
+assert.ok(!extractor.includes('koma:fetch-image'), 'extraction must not use service-worker fetching');
+assert.ok(!extractor.includes('canvasToBlob'), 'extraction must not read page canvas pixels');
+assert.ok(extractor.includes('captureVisibleTab') || extractor.includes('captureVisibleRegion'), 'capture must go through captureVisibleTab');
+assert.ok(extractor.includes('CAPTURE_VISIBILITY_EVENT'), 'Koma UI must hide itself during capture');
+
+const background = readFileSync(join(root, 'entrypoints/background.ts'), 'utf8');
+assert.ok(!background.includes('koma:fetch-image'), 'background must not fetch website image URLs');
+assert.ok(background.includes('captureVisibleTab'), 'background must capture via captureVisibleTab');
+
+// --- Replacement layer: layout-preserving hide, original never source-swapped
+assert.ok(display.includes('data-koma-replacement'), 'cleaned image must render in a replacement layer');
+assert.ok(display.includes('visibility = "hidden"'), 'original hides via visibility (layout preserved)');
+assert.ok(!display.includes('img.src = translatedUrl'), 'original img src must not be swapped');
+assert.ok(display.includes('resizedWidth'), 'layout must honor user-resized region boxes');
+
 console.log('text-editor store + wiring regression checks: PASS');

@@ -56,7 +56,7 @@ Koma is a manga/manhwa/manhua translation system that enables users to select co
    - Calls `extractCandidates` to extract each image's bitmap (via canvas, background fetch, or screenshot fallback).
    - Calls `translationApi.createJob(files, targetLang)` → creates a backend job, charges `COST_PER_IMAGE` per image.
    - Polls `/jobs/{jobId}` every 2s until status is `done`/`completed_with_errors`/`failed`/`cancelled`.
-   - On completion: fetches the cleaned result blob via `translationApi.fetchResultBlob(im.resultUrl)`, creates a `blob:` URL (`URL.createObjectURL`), stores it as `candidate.translatedUrl`, and calls `applyTranslation(c, translatedUrl)` which swaps the page image source.
+   - On completion: fetches the cleaned result blob via `translationApi.fetchResultBlob(im.resultUrl)`, creates a `blob:` URL (`URL.createObjectURL`), stores it as `candidate.translatedUrl`, and calls `applyTranslation(c, translatedUrl)` which shows it in a replacement layer over the untouched original element (see Section B, Text editor and rendering).
    - Region overlays are rendered via `renderRegionOverlay` (`services/translated-display.ts`).
 
 4. **Editing translated text**: After translated images exist, the left panel shows a **Text Editor toggle button**. Clicking it opens a right-side editor panel beside the workspace (state in `editorStore`); clicking again closes it and the workspace re-expands. Clicking a region on the page/preview dispatches `koma:edit-region`/`koma:select-region` and selects it; regions can also be **dragged** (`koma:move-region`, committed as natural-image-pixel offsets). Font family is always global (all images); other typography applies per scope (All Text vs Selected Text) held in `editorStore`. Edits are CSS-only: `imageStore.patch` updates region fields, `renderRegionOverlay` re-renders the overlay. No OCR/removal/translation re-run. If translated results are cleared, the editor auto-closes and its button hides.
@@ -75,7 +75,7 @@ Koma is a manga/manhwa/manhua translation system that enables users to select co
 koma/
   .wxt/              WXT build output
   entrypoints/
-    background.ts    Service worker: message handler (koma:fetch-image, koma:download, koma:api-request)
+    background.ts    Service worker: message handler (koma:capture-visible, koma:download, koma:api-request)
     popup/App.tsx    Account UI: sign in/out, balance, history, api URL config
     content.tsx      Content script: shadow-root UI host, KomaRoot, event watches
   components/
@@ -99,7 +99,7 @@ koma/
     credit-service.ts      Credit balance, top-up, ensure
     auth-service.ts        Sign in/out/refresh with JWT tokens
     image-detector.ts      PaddleOCR-backed detection (runs in content script)
-    image-extractor.ts     Image extraction (canvas / background fetch / screenshot)
+    image-extractor.ts     Screenshot-only capture (captureVisibleTab stitch) + download
     translation-api.ts     Client for /api/v1 jobs/balance/jobs/ regions/results
     translated-display.ts  Render region CSS overlays over page images
   stores/
@@ -134,7 +134,7 @@ koma/
   - `permissions: ['storage', 'activeTab', 'downloads']`
   - `host_permissions: ['<all_urls>']`
   - `web_accessible_resources: [{ resources: ['icons/*.png'], matches: ['<all_urls>'] }]`
-- **Background service worker**: `koma/entrypoints/background.ts`. Handles `koma:fetch-image` (single-attempt fetch, credentials `include`), `koma:capture-visible` (screenshot via `chrome.tabs.captureVisibleTab`, permission errors surfaced plainly), `koma:download` (system `chrome.downloads.download`), `koma:api-request` (relay fetch from content script).
+- **Background service worker**: `koma/entrypoints/background.ts`. Handles `koma:capture-visible` (screenshot via `chrome.tabs.captureVisibleTab`; verifies the sender tab is still active; permission errors surfaced plainly), `koma:download` (system `chrome.downloads.download`), `koma:api-request` (relay fetch from content script). It never fetches website image URLs.
 - **Content script**: `koma/entrypoints/content.tsx`. Injects Koma UI into pages via shadow DOM anchored at `document.documentElement`. Uses `createShadowRootUi` with `isolateEvents: true`. The root host has `pointer-events:none!important` and `z-index:2147483647!important` but is zero-size and position:fixed, so it only captures events for its own fixed children (launcher/panel/overlay).
 
 ### Content scripts
@@ -146,7 +146,7 @@ koma/
 
 ### Background/service worker
 - **`background.ts`** — Receives messages from the content script via `chrome.runtime.onMessage`. Routes:
-  - `koma:fetch-image` → fetch image blob (with credential retry), return data URL.
+  - (No image-fetch message exists — capture is screenshot-only.)
   - `koma:capture-visible` → `chrome.tabs.captureVisibleTab`.
   - `koma:download` → `chrome.downloads.download` (system save-as).
   - `koma:api-request` → relay fetch to FastAPI backend (the content script's page origin is blocked by CORS; the background worker uses `chrome-extension://` origin which the backend allows).
@@ -177,11 +177,9 @@ koma/
 - Marked crops run the normal OCR → removal → translation pipeline on just that crop.
 
 ### Cross-origin image handling
-- The content script cannot `canvas.read` cross-origin images without tainting.
-- **Flow**: `extractImage` (`services/image-extractor.ts`) — a single Chrome Extension API mechanism (no page-canvas/blob-harvesting pipelines):
-  1. `fetchViaBackground` → service worker (`koma:fetch-image`) — exactly one request per extraction (`credentials: 'include'`, streamed 25 MB cap via `readBlobLimited`, image content-type check); data/blob URLs are decoded in place with no network request. Concurrent duplicate extractions of the same candidate are deduped in-flight, and extracted width/height/MIME are recorded on the candidate record.
-  2. The existing screenshot feature (`screenshotWithScroll` via `chrome.tabs.captureVisibleTab`) for images the fetch cannot access and for `<canvas>` candidates (which have no URL): scrolls into view (triggering lazy loaders), waits for the bitmap (`waitForImageLoad`, bounded), captures one crop or stitches overlapping viewport sections for taller-than-viewport images by measured element-relative coordinates (no duplicated/dropped rows), and always restores window + ancestor-scroller positions in `finally`. Screenshot runs are serialized process-wide (they drive page scroll). Capture-permission failures are reported plainly (Chrome blocks some tabs) — access is never bypassed.
-- Every step appends a reason to an aggregated error (`fetch: … canvas: … screenshot: …`) so failures are explainable per image; failed extractions surface Retry in the panel and are never sent to the backend.
+- **Screenshot-only capture** (`extractImage` in `services/image-extractor.ts`): the single extraction mechanism is `chrome.tabs.captureVisibleTab` via the background worker, cropped to the element's measured rect (`screenshot-capture.ts`: CSS→bitmap scale from actual screenshot/viewport dimensions per axis, captures spaced ≥500ms apart). There is **no** URL fetching, service-worker image fetch, page-canvas reading, or blob/resource harvesting anywhere in the extension; DOM is used only to detect/measure elements. `<canvas>` candidates are captured the same way (they have no URL).
+- `screenshotWithScroll`: sessions, not element references, drive capture. A `CaptureSession` holds the logical identity (`CaptureIdentity`: kind, resolved src, CSS size — strict matching in `identityMatches`, so a neighbouring page never matches), expected height, candidate scrollers (nearest scrollable ancestor incl. `overflow:hidden` JS panes → window fallback), and saved scroll positions. Each round re-resolves the currently rendered element (`resolveSessionElement`: fast path if the bound node still matches its identity — recycled nodes with a changed source are rejected — else a bounded ~2s stabilization search by strict identity; ambiguous/no match fails with a distinct plain error). Scrolling is verified by *actual* `scrollTop` movement per candidate (`scrollStep` skips scrollers that don't move; exhaustion is a distinct error from coverage stalls, dimension changes, gaps, and disconnects). Detector pruning is paused (`imageStore.setPrunePaused`) for the session so virtualized removal can't delete the candidate mid-capture. Otherwise as before: hides Koma UI (`koma:capture-visibility`), scrolls into view, waits for the bitmap, captures one crop or stitches overlapping sections by measured image-local coverage (no duplicated/dropped rows; truncated/dimension-changed captures fail loudly), restores all scroller + window positions in `finally`. Serialized process-wide, cancellable via `AbortSignal`. The background verifies the sender tab is still active and surfaces Chrome capture restrictions plainly — access is never bypassed, and no other method is substituted on failure. Manual recovery is the existing Screenshot mode (capture the visible section as its own candidate).
+- Concurrent duplicate captures of the same candidate are deduped in-flight; the stitched result is stored as the candidate blob + `capturedUrl` preview (revoking the previous one) with extracted width/height/MIME recorded. Failed captures surface Retry in the panel with the plain reason and are never sent to the backend. Manual ScreenshotOverlay candidates already hold their blob and skip capture.
 - **Download**: `downloadOriginal` → same extraction flow → sends blob to background → `chrome.downloads.download`. The background has the `host_permissions` needed.
 
 ### Image preview and download
@@ -193,7 +191,7 @@ koma/
 2. `start(targetLang)` → credit check → extract candidates → `translationApi.createJob` → job ID.
 3. Backend polls `/jobs/{jobId}` every 2s.
 4. When job is `done`: each image's `im.regions` (OCR regions), `im.resultUrl`, and `im.translatedUrl` (blob) are stored.
-5. `applyTranslation(c, translatedUrl)` swaps the page image source, saves `ORIGINAL_SRC` for restore.
+5. `applyTranslation(c, translatedUrl)` shows the cleaned image in a replacement layer inside the existing wrapper (original element untouched; hidden with `visibility:hidden` only after the layer loads).
 6. Region overlays are rendered via `renderRegionOverlay` — CSS-positioned `div`s with `pointer-events:auto` over clickable regions.
 7. User can click regions to select them and open/drag in the right-side TextEditor (font family global; size/bold/italic/alignment/color scoped All vs Selected; drag to reposition; resets from captured defaults — all CSS-only overlay updates).
 
@@ -221,8 +219,8 @@ koma/
 - **`services/credit-service.ts`** — `getBalance`, `ensureCredits`, `topup` (dev only).
 - **`services/auth-service.ts`** — JWT auth against `/auth/login`, `/auth/register`, `/auth/refresh`, `/auth/logout`. Tokens stored in `chrome.storage.local` under `koma:dev-session`.
 - **`services/api-config.ts`** — `getApiBase` (storage + `VITE_KOMA_API_URL` env), `setApiBase`, `backendOrigin`, `resolveBackendUrl`.
-- **`services/image-extractor.ts`** — `extractImage` (single background-fetch mechanism + existing serialized screenshot feature; in-flight dedupe; extracted dims/MIME recorded), `downloadOriginal`, `screenshotWithScroll`.
-- **`services/translated-display.ts`** — `applyTranslation`, `setShowingOriginal`, `renderRegionOverlay`, `cssForRegion`, `cssFontFamily`, `imageForOverlay`, `wrapImage`, `removeOverlay`. Handles page image swapping, original-source retention, and CSS overlay generation.
+- **`services/image-extractor.ts`** — `extractImage` (screenshot-only via `captureVisibleRegion`; serialized + cancellable; in-flight dedupe; `capturedUrl` preview + extracted dims/MIME recorded; hides Koma UI during capture), `downloadOriginal`, `screenshotWithScroll`, `captureTallStitched`.
+- **`services/translated-display.ts`** — `applyTranslation`, `setShowingOriginal`, `renderRegionOverlay`, `cssForRegion`, `cssFontFamily`, `imageForOverlay`, `wrapImage`, `removeOverlay`. Handles the replacement layer (original element preserved; `visibility:hidden` hide only after layer load; exact inline-visibility restore), and CSS overlay generation. Regions carry optional `resizedWidth/resizedHeight` (natural px) honored by `layoutRegion` over auto sizing.
 
 ### Environment/configuration requirements
 - **Extension**: No API keys needed. Calls the backend with bearer tokens. API base URL configurable via `chrome.storage.local` or `VITE_KOMA_API_URL` env (default `http://127.0.0.1:8001/api/v1`).
@@ -670,6 +668,7 @@ The API is at `http://127.0.0.1:8001/api/v1/...`.
 - **35-image batch with isolation**: Bounded `JOB_IMAGE_CONCURRENCY=2`, per-image failure isolation, order preservation, refund of unfinished images. (Verified via `test_job_pipeline_integrity.py` test D.)
 - **Per-image diagnostics**: Distinguishes `not_run`/`zero_detections`/`failed`/`detected` + `partial` flag + `errors[]` + `warnings[]`. (Verified via `test_job_pipeline_integrity.py` tests + `_build_diagnostics`.)
 - **koma TSC + WXT build**: `tsc --noEmit` exit 0; `wxt build` produces valid MV3 CRX.
+- **Virtualization-aware screenshot capture**: capture sessions re-identify re-rendered elements by strict identity (src + CSS size; next page never matches), verify actual scroller movement across candidate containers (incl. `overflow:hidden` panes), wait bounded stabilization after scrolls, pause detector pruning during capture, and report distinct errors (no scroller moved / element disconnected & unidentifiable / ambiguous match / dimension changed / coverage gap / cancelled). Verified by unit matcher tests + typecheck/build; **live virtualized-reader browser test still pending** (no browser in the dev environment).
 - **Toggle Text Editor + global typography (2026-12-16)**: Right-side editor panel toggled from the left workspace, button gated on translated-image availability and auto-closed when results clear; All/Selected scopes; global font family; Bold/Italic; drag-to-move on page/preview/thumbnail with image-relative offsets; reset selected/all/position from captured defaults. Verified by `scripts/check-text-editor.mjs` + typecheck/build. Live browser drag smoke test still recommended.
 - **Deep Translator provider (2026-12-16)**: Keyless `deep_translator` provider (`TRANSLATE_PROVIDER=deep_translator`, alias `TRANSLATION_PROVIDER`): per-region in reading order, auto source, chunking, bounded-timeout retries with backoff, per-region `status` with original text preserved on failure, propagated as `translation_status` to job/primary regions. 10 mocked unit tests pass; **live Google calls from the dev network returned persistent 429 rate-limit errors** (failure path verified live; success path needs retest from an unblocked network).
 - **Bounded job pool + restart recovery (2026-12-16)**: Shared `JOB_MAX_CONCURRENT_JOBS` pool (excess jobs queue), sync OCR/inpaint slots shared between sync and async pipelines, and `recover_pending_jobs()` resubmitting jobs left pending by a previous process without double-charge/double-refund. Covered by `backend/tests/test_job_reliability.py` + full suite (154 passed).
@@ -705,7 +704,7 @@ This revision supersedes the test counts and provider/editor descriptions in the
 - **Bold/Italic**: `TextRegion.fontWeight/fontStyle`, emitted by `cssForRegion`, mapped from backend `font_weight/font_style` in `useTranslation`.
 - **Draggable positions**: page overlay, `OverlayViewer`, and active `ImagePreview` thumbnail; offsets stored as natural-image pixels (existing `offsetX/Y` semantics — image-relative, resize/zoom/DPR-proof). Events: `koma:select-region`, `koma:move-region` (+ existing `koma:edit-region` for click-to-open).
 - **Resets**: defaults captured per region on job assignment (`editorStore.captureDefaults(..., overwrite=true)` in `useTranslation`); Reset selected/all restore them (global family re-applied), Reset position zeroes offsets. No backend calls.
-- **Extraction hardening**: `resolveImgSrc` (placeholder-aware lazy/`srcset` resolution), lazy attribute MutationObserver coverage, `waitForImageLoad` before screenshot fallback, scroll-through **Rescan** with scroll restoration (`useImageDetection`). Extraction is a single background-fetch mechanism (one request, in-flight dedupe, extracted dims/MIME recorded) with the existing stitched-screenshot feature for inaccessible/canvas candidates (serialized; aggregated per-step errors) — page-canvas extraction was removed. Scoring gates relaxed (180px/50k area, `MIN_SCORE` 25) so smaller valid pages are admitted while icons/avatars/banners still fail. Regression: `scripts/check-image-detection.mjs`.
+- **Extraction hardening**: `resolveImgSrc` (placeholder-aware lazy/`srcset` resolution), lazy attribute MutationObserver coverage, `waitForImageLoad` before screenshot fallback, scroll-through **Rescan** with scroll restoration (`useImageDetection`). Extraction is screenshot-only (`captureVisibleTab`, serialized, cancellable, ≥500ms capture spacing, Koma UI hidden during capture, sender-tab verification in the background; in-flight dedupe; `capturedUrl` preview + extracted dims/MIME recorded) — all URL-fetch and page-canvas pipelines were removed, and failures surface plainly with Retry instead of substituting another method. Scoring gates relaxed (180px/50k area, `MIN_SCORE` 25) so smaller valid pages are admitted while icons/avatars/banners still fail. Regression: `scripts/check-image-detection.mjs`.
 - **Overlay geometry / blob limits**: overlap adjustment moved to pure `utils/overlay-geometry.ts` (`adjustForOverlap`/`rectsOverlap`, re-exported from `translated-display.ts`); streamed 25 MB cap in `utils/limited-blob.ts` enforced by the background fetcher. Regression: `scripts/check-overlay-and-blob.mjs` (also asserts the page overlay still passes adjusted `x, y` to `cssForRegion`).
 - Also fixed: stray trailing quote in `cssFontFamily` (now exported), region `cursor:grab`, dynamic option for non-listed global font stacks.
 

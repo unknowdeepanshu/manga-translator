@@ -11,10 +11,17 @@ export interface VisibleRect { x: number; y: number; width: number; height: numb
  * currently visible in the viewport — including cross-origin-protected
  * images whose pixels cannot be read via canvas.
  */
+/** Chrome throttles `captureVisibleTab` (~2/sec); space captures out. */
+let lastCaptureAt = 0;
+const MIN_CAPTURE_INTERVAL_MS = 500;
+
 export async function captureVisibleRegion(rect: VisibleRect): Promise<Blob> {
   if (!rect || ![rect.x, rect.y, rect.width, rect.height].every(Number.isFinite) || rect.width < 1 || rect.height < 1) {
     throw new Error('Invalid screenshot region.');
   }
+  const waitMs = MIN_CAPTURE_INTERVAL_MS - (Date.now() - lastCaptureAt);
+  if (waitMs > 0) await sleep(waitMs);
+  lastCaptureAt = Date.now();
   const resp = (await chrome.runtime.sendMessage({
     type: 'koma:capture-visible',
     rect,

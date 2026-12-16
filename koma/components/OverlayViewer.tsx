@@ -24,6 +24,19 @@ interface Props {
   onSelectRegion?: (regionId: string) => void;
   /** Natural-image-pixel offsets, committed once at drag end. */
   onMoveRegion?: (regionId: string, offsetX: number, offsetY: number) => void;
+  /** Natural-image-pixel box size, committed once at resize-drag end. */
+  onResizeRegion?: (regionId: string, width: number, height: number) => void;
+}
+
+interface ResizeDrag {
+  regionId: string;
+  startX: number;
+  startY: number;
+  baseWidth: number;
+  baseHeight: number;
+  dx: number;
+  dy: number;
+  moved: boolean;
 }
 
 interface DragState {
@@ -42,10 +55,11 @@ interface DragState {
  * translated page. The cleaned image and the CSS overlay are composed here
  * exactly as on the page, using natural-image pixel coordinates.
  */
-export function OverlayViewer({ candidate, selectedRegionId, onClose, onEditRegion, onSelectRegion, onMoveRegion }: Props) {
+export function OverlayViewer({ candidate, selectedRegionId, onClose, onEditRegion, onSelectRegion, onMoveRegion, onResizeRegion }: Props) {
   const [viewport, setViewport] = useState({ width: window.innerWidth, height: window.innerHeight });
   const [isClosing, setIsClosing] = useState(false);
   const [drag, setDrag] = useState<DragState | null>(null);
+  const [resizeDrag, setResizeDrag] = useState<ResizeDrag | null>(null);
   const justDragged = useRef(false);
 
   useEffect(() => {
@@ -149,6 +163,9 @@ export function OverlayViewer({ candidate, selectedRegionId, onClose, onEditRegi
             const dx = dragging ? drag.dx : 0;
             const dy = dragging ? drag.dy : 0;
             const selected = selectedRegionId === r.id;
+            const resizing = resizeDrag?.regionId === r.id && resizeDrag.moved;
+            const dispW = layout.width + (resizing ? resizeDrag.dx : 0);
+            const dispH = layout.height + (resizing ? resizeDrag.dy : 0);
             return (
               <button
                 key={r.id}
@@ -167,7 +184,7 @@ export function OverlayViewer({ candidate, selectedRegionId, onClose, onEditRegi
                 style={{
                   ...cssTextToStyle(cssForRegion(
                     r, layout.direction, scale, scale,
-                    layout.fontSize, layout.width, layout.height,
+                    layout.fontSize, Math.max(10, dispW), Math.max(10, dispH),
                     x + dx, y + dy,
                   )),
                   background: selected ? 'rgba(167,139,250,0.14)' : 'transparent',
@@ -179,6 +196,51 @@ export function OverlayViewer({ candidate, selectedRegionId, onClose, onEditRegi
                 }}
               >
                 {r.text}
+                {selected && (
+                  <span
+                    role="button"
+                    tabIndex={-1}
+                    aria-label="Resize text region"
+                    title="Drag to resize"
+                    className="absolute right-0 bottom-0 h-3.5 w-3.5 cursor-nwse-resize rounded-br bg-koma-accent/90"
+                    style={{ touchAction: 'none' }}
+                    onPointerDown={(e) => {
+                      e.stopPropagation();
+                      onSelectRegion?.(r.id);
+                      (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+                      setResizeDrag({
+                        regionId: r.id,
+                        startX: e.clientX,
+                        startY: e.clientY,
+                        baseWidth: r.resizedWidth ?? layout.width / scale,
+                        baseHeight: r.resizedHeight ?? layout.height / scale,
+                        dx: 0,
+                        dy: 0,
+                        moved: false,
+                      });
+                    }}
+                    onPointerMove={(e) => {
+                      if (!resizeDrag || resizeDrag.regionId !== r.id) return;
+                      const rdx = e.clientX - resizeDrag.startX;
+                      const rdy = e.clientY - resizeDrag.startY;
+                      setResizeDrag({ ...resizeDrag, dx: rdx, dy: rdy, moved: resizeDrag.moved || Math.hypot(rdx, rdy) > 3 });
+                    }}
+                    onPointerUp={() => {
+                      if (!resizeDrag || resizeDrag.regionId !== r.id) return;
+                      if (resizeDrag.moved) {
+                        justDragged.current = true;
+                        onResizeRegion?.(
+                          r.id,
+                          Math.max(20, Math.round(resizeDrag.baseWidth + resizeDrag.dx / scale)),
+                          Math.max(16, Math.round(resizeDrag.baseHeight + resizeDrag.dy / scale)),
+                        );
+                      }
+                      setResizeDrag(null);
+                    }}
+                    onPointerCancel={() => setResizeDrag(null)}
+                    onClick={(e) => { e.stopPropagation(); justDragged.current = resizeDrag !== null; }}
+                  />
+                )}
               </button>
             );
           })}

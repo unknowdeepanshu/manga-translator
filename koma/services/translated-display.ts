@@ -9,14 +9,21 @@ import {
 export { adjustForOverlap, rectsOverlap } from "~/utils/overlay-geometry";
 
 /**
- * Shows/hides translated images in place on the page.
- * Originals are always retained (element.src / dataset attributes) so the
- * user can restore them. Layout is preserved: we only swap the source.
+ * Website replacement rendering. The original element is never removed or
+ * source-swapped: an extension-owned replacement layer (an <img> for img
+ * candidates, a background div for background candidates) is shown inside
+ * the existing wrapper, and the original is hidden with
+ * `visibility:hidden` (layout preserved — no display:none, no reflow) only
+ * after the replacement has loaded. Restoring removes the layer and puts
+ * back the original inline visibility exactly. <canvas> candidates keep
+ * the pre-existing proxy-img approach. If a replacement fails to load, the
+ * original simply stays visible.
  */
-const ORIGINAL_SRC = "data-koma-original-src";
-const ORIGINAL_BG = "data-koma-original-bg";
 const WRAPPER = "data-koma-wrapper";
 const OVERLAY = "data-koma-overlay";
+const REPLACEMENT = "data-koma-replacement";
+const REPLACEMENT_DIV = "data-koma-replacement-div";
+const ORIG_VISIBILITY = "data-koma-orig-visibility";
 
 export const EDIT_REGION_EVENT = "koma:edit-region";
 /** Fired on region pointerdown: selects the region without opening the editor. */
@@ -52,21 +59,118 @@ export function highlightSelectedRegion(candidateId?: string, regionId?: string)
     });
 }
 
+function hideOriginal(img: HTMLImageElement) {
+  if (img.getAttribute(ORIG_VISIBILITY) === null)
+    img.setAttribute(ORIG_VISIBILITY, img.style.visibility ?? "");
+  img.style.visibility = "hidden"; // layout preserved (unlike display:none)
+}
+
+function restoreOriginal(img: HTMLImageElement) {
+  const saved = img.getAttribute(ORIG_VISIBILITY);
+  if (saved !== null) {
+    img.style.visibility = saved;
+    img.removeAttribute(ORIG_VISIBILITY);
+  }
+}
+
+function removeImgReplacements(img: HTMLImageElement) {
+  img.parentElement
+    ?.querySelectorAll(`[${REPLACEMENT}="1"]`)
+    .forEach((n) => n.remove());
+  restoreOriginal(img);
+}
+
+/** Show the cleaned image in a replacement layer over an <img> original.
+ *  `onReady` (render overlays) fires only once the layer has loaded and
+ *  the original is hidden; on failure the layer is dropped and the
+ *  original stays visible. */
+function ensureImgReplacement(c: CandidateRecord, translatedUrl: string, onReady: () => void) {
+  const img = c.element as HTMLImageElement;
+  const wrap = wrapImage(img);
+  let rep = wrap.querySelector<HTMLImageElement>(`[${REPLACEMENT}="1"]`);
+  if (!rep) {
+    rep = document.createElement("img");
+    rep.setAttribute(REPLACEMENT, "1");
+    rep.alt = "";
+    rep.draggable = false;
+    rep.style.cssText =
+      "position:absolute;inset:0;width:100%;height:100%;object-fit:fill;pointer-events:none;";
+    wrap.appendChild(rep);
+  }
+  const ready = () => {
+    if (rep.dataset.komaSrc !== translatedUrl || !img.isConnected) return;
+    hideOriginal(img);
+    onReady();
+  };
+  if (rep.dataset.komaSrc === translatedUrl && rep.complete && rep.naturalWidth > 0) {
+    ready();
+    return;
+  }
+  rep.dataset.komaSrc = translatedUrl;
+  rep.onload = ready;
+  rep.onerror = () => {
+    if (rep.dataset.komaSrc === translatedUrl) {
+      rep.remove();
+      restoreOriginal(img);
+      console.warn("[koma] cleaned image failed to load; original kept visible");
+    }
+  };
+  rep.src = translatedUrl;
+  if (rep.complete && rep.naturalWidth > 0) ready();
+}
+
+function removeBgReplacements(el: HTMLElement) {
+  el.querySelectorAll(`:scope > [${REPLACEMENT_DIV}="1"]`).forEach((n) => n.remove());
+}
+
+/** Background-image candidates: cover the original background with a
+ *  replacement layer div (original background untouched underneath). */
+function ensureBgReplacement(el: HTMLElement, translatedUrl: string, onReady: () => void) {
+  ensureBackgroundHost(el);
+  let layer = el.querySelector<HTMLElement>(`:scope > [${REPLACEMENT_DIV}="1"]`);
+  if (!layer) {
+    layer = document.createElement("div");
+    layer.setAttribute(REPLACEMENT_DIV, "1");
+    const cs = window.getComputedStyle(el);
+    layer.style.cssText =
+      `position:absolute;inset:0;pointer-events:none;background-size:${cs.backgroundSize};` +
+      `background-position:${cs.backgroundPosition};background-repeat:${cs.backgroundRepeat};`;
+    el.appendChild(layer);
+  }
+  const target = layer;
+  if (target.dataset.komaSrc === translatedUrl && target.style.backgroundImage) {
+    onReady();
+    return;
+  }
+  target.dataset.komaSrc = translatedUrl;
+  const probe = new Image();
+  probe.onload = () => {
+    if (!el.isConnected || target.dataset.komaSrc !== translatedUrl) return;
+    target.dataset.komaSrc = translatedUrl;
+    target.style.backgroundImage = `url("${translatedUrl}")`;
+    onReady();
+  };
+  probe.onerror = () => {
+    target.remove();
+    console.warn("[koma] cleaned background failed to load; original kept visible");
+  };
+  probe.src = translatedUrl;
+}
+
 /** Apply a translated image URL to the candidate and render overlays. */
 export function applyTranslation(c: CandidateRecord, translatedUrl: string) {
   imageStore.patch(c.id, { translatedUrl, showingOriginal: false });
-  if (c.kind === "screenshot" || !c.element || !c.element.isConnected) return; // no page element to swap
+  if (c.kind === "screenshot" || !c.element || !c.element.isConnected) return; // no page element to replace
   const el = c.element;
   if (c.kind === "img") {
-    const img = el as HTMLImageElement;
-    if (!img.getAttribute(ORIGINAL_SRC))
-      img.setAttribute(ORIGINAL_SRC, img.currentSrc || img.src);
-    img.src = translatedUrl;
-  } else if (c.kind === "background") {
-    if (!el.getAttribute(ORIGINAL_BG))
-      el.setAttribute(ORIGINAL_BG, el.style.backgroundImage);
-    el.style.backgroundImage = `url("${translatedUrl}")`;
-  } else if (c.kind === "canvas") {
+    ensureImgReplacement(c, translatedUrl, () => renderRegionOverlay(c));
+    return;
+  }
+  if (c.kind === "background") {
+    ensureBgReplacement(el, translatedUrl, () => renderRegionOverlay(c));
+    return;
+  }
+  if (c.kind === "canvas") {
     let proxy = el.nextElementSibling as HTMLImageElement | null;
     if (!proxy || proxy.dataset.komaProxy !== "1") {
       proxy = document.createElement("img");
@@ -89,17 +193,19 @@ export function setShowingOriginal(c: CandidateRecord, original: boolean) {
   const el = c.element;
   if (c.kind === "img") {
     const img = el as HTMLImageElement;
-    img.src =
-      original ?
-        (img.getAttribute(ORIGINAL_SRC) ?? img.src)
-      : (c.translatedUrl ?? img.src);
+    if (original) {
+      removeImgReplacements(img);
+    } else if (c.translatedUrl) {
+      ensureImgReplacement(c, c.translatedUrl, () => renderRegionOverlay(c));
+      return; // overlay renders once the replacement layer is ready
+    }
   } else if (c.kind === "background") {
-    el.style.backgroundImage =
-      original ?
-        (el.getAttribute(ORIGINAL_BG) ?? "")
-      : c.translatedUrl ?
-        `url("${c.translatedUrl}")`
-      : el.style.backgroundImage;
+    if (original) {
+      removeBgReplacements(el);
+    } else if (c.translatedUrl) {
+      ensureBgReplacement(el, c.translatedUrl, () => renderRegionOverlay(c));
+      return;
+    }
   } else if (c.kind === "canvas") {
     const proxy = el.nextElementSibling as HTMLImageElement | null;
     (el as HTMLElement).style.display = original ? "" : "none";
@@ -210,11 +316,19 @@ export function layoutRegion(
   const top = (r.y + (r.offsetY ?? 0)) * scaleY;
   const direction = getWritingModeDirection(r);
   const fontSize = calculateFontSize(r, scaleX, scaleY, naturalWidth, naturalHeight);
-  const width = calculateTextWidth(r, scaleX, r.text.length, r.width);
-  const height =
+  // User-resized box (natural px) wins over auto layout when set.
+  const width =
+    r.resizedWidth != null && r.resizedWidth > 0
+      ? Math.max(10, r.resizedWidth * scaleX)
+      : calculateTextWidth(r, scaleX, r.text.length, r.width);
+  const autoHeight =
     direction === "vertical"
       ? Math.max(r.height * scaleY, fontSize * 1.5)
       : Math.max(fontSize * 1.2, r.height * scaleY);
+  const height =
+    r.resizedHeight != null && r.resizedHeight > 0
+      ? Math.max(10, r.resizedHeight * scaleY)
+      : autoHeight;
   return { direction, fontSize, width, height, left, top };
 }
 

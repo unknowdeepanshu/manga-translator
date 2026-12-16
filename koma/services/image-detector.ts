@@ -45,7 +45,7 @@ export function resolveImgSrc(el: HTMLImageElement): { src: string; placeholder:
   return { src: lazy || srcset || current, placeholder: !lazy && !srcset };
 }
 
-function bgUrl(el: HTMLElement): string {
+export function bgUrl(el: HTMLElement): string {
   const bg = getComputedStyle(el).backgroundImage;
   if (!bg || bg === 'none') return '';
   const m = bg.match(BG_RE);

@@ -14,7 +14,7 @@ import {
   withGlobalFontFamily,
   type EditorScope,
 } from '~/stores/editor-store';
-import { extractImage, downloadOriginal } from '~/services/image-extractor';
+import { CAPTURE_VISIBILITY_EVENT, extractImage, downloadOriginal } from '~/services/image-extractor';
 import {
   EDIT_REGION_EVENT,
   MOVE_REGION_EVENT,
@@ -69,6 +69,9 @@ function KomaActive() {
   const [panelOffset, setPanelOffset] = useState<Pos>({ x: -(PANEL_W + 10), y: 0 });
   const [viewingCandidateId, setViewingCandidateId] = useState<string | undefined>(undefined);
   const [screenshotMode, setScreenshotMode] = useState(false);
+  // True while a screenshot capture runs: panel/launcher hide so Koma's own
+  // UI can never appear inside a captured image; `open` state is untouched.
+  const [captureHidden, setCaptureHidden] = useState(false);
   const [markMode, setMarkMode] = useState(false);
   const [creditRefreshKey, setCreditRefreshKey] = useState(0);
   const [resizeTick, setResizeTick] = useState(0);
@@ -177,6 +180,14 @@ function KomaActive() {
     if (candidates.length === 0) setOpen(false);
   }, [candidates.length]);
 
+  useEffect(() => {
+    const onCaptureVisibility = (event: Event) => {
+      setCaptureHidden(Boolean((event as CustomEvent<{ active: boolean }>).detail?.active));
+    };
+    window.addEventListener(CAPTURE_VISIBILITY_EVENT, onCaptureVisibility);
+    return () => window.removeEventListener(CAPTURE_VISIBILITY_EVENT, onCaptureVisibility);
+  }, []);
+
   // Keep editor visibility synchronized with translation results: no
   // translated images => editor closed, button hidden, selection cleared.
   // Global typography settings themselves are preserved.
@@ -203,7 +214,7 @@ function KomaActive() {
   const retryExtract = useCallback(async (id: string) => {
     const c = imageStore.get(id);
     if (!c) return;
-    imageStore.patch(id, { status: 'extracting', error: undefined, progressLabel: 'Extracting…' });
+    imageStore.patch(id, { status: 'extracting', error: undefined, progressLabel: 'Capturing…' });
     try {
       const blob = await extractImage(c);
       imageStore.patch(id, { blob, status: 'idle', error: undefined, progressLabel: undefined });
@@ -320,6 +331,10 @@ function KomaActive() {
     applyRegionEdit(candidateId, regionId, { offsetX, offsetY });
   }, [applyRegionEdit]);
 
+  const handleResizeRegion = useCallback((candidateId: string, regionId: string, width: number, height: number) => {
+    applyRegionEdit(candidateId, regionId, { resizedWidth: width, resizedHeight: height });
+  }, [applyRegionEdit]);
+
   const resetOneRegion = useCallback((candidateId: string, regionId: string) => {
     const defaults = editorStore.getDefaults(candidateId, regionId);
     if (!defaults) return;
@@ -431,7 +446,7 @@ function KomaActive() {
         />
       )}
       <ImageSelectionPanel
-        open={open}
+        open={open && !captureHidden}
         pos={launcherPos ? { x: launcherPos.x + panelOffset.x, y: launcherPos.y + panelOffset.y } : null}
         candidates={candidates}
         selectedCount={selectedCount}
@@ -468,6 +483,7 @@ function KomaActive() {
         onToggleEditor={toggleEditor}
         onSelectRegion={selectRegion}
         onMoveRegion={handleMoveRegion}
+        onResizeRegion={handleResizeRegion}
         onMarkRegion={openMarkRegion}
         onView={handleView}
         onCloseView={handleCloseView}
@@ -487,7 +503,7 @@ function KomaActive() {
       <FloatingLauncher
         // ON means the launcher is available on every site, even before any
         // image is detected (Auto detect lives inside the panel).
-        visible={!screenshotMode}
+        visible={!screenshotMode && !captureHidden}
         open={open}
         pos={launcherPos}
         onToggle={() => setOpen((v) => !v)}

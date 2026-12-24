@@ -22,9 +22,19 @@ interface DevSession {
   user: KomaUser;
 }
 
+// Simple in-memory cache for /me endpoint to avoid redundant auth checks.
+interface MeCache {
+  data: { user: { id: string; email: string }; credits: number };
+  timestamp: number;
+}
+
+/** Default TTL: 5 minutes (credentials are short-lived anyway). */
+const ME_CACHE_TTL_MS = 5 * 60 * 1000;
+
 class AuthService {
   provider: AuthProvider = 'dev-backend';
   private devSession: DevSession | null = null;
+  private meCache: MeCache | null = null;
 
   async init(onChange: (s: AuthState) => void) {
     try {
@@ -45,6 +55,24 @@ class AuthService {
       this.devSession = (stored?.[DEV_SESSION_KEY] as DevSession | undefined) ?? this.devSession;
     } catch { /* keep cached */ }
     return this.devSession?.token ?? null;
+  }
+
+  async getMe(): Promise<{ user: { id: string; email: string }; credits: number }> {
+    const now = Date.now();
+    // Return cached data if still fresh.
+    if (this.meCache && now - this.meCache.timestamp < ME_CACHE_TTL_MS) {
+      return this.meCache.data;
+    }
+    // Fetch /me directly: translationApi.me() would be a circular import
+    // (translation-api already imports this service for the access token).
+    const token = await this.getAccessToken();
+    const { status, data } = await backendFetchJson('/me', {
+      headers: token ? { Authorization: `Bearer ${token}` } : {},
+    });
+    if (status < 200 || status >= 300) throw new Error(backendErrorDetail(data, status));
+    const me = data as { user: { id: string; email: string }; credits: number };
+    this.meCache = { data: me, timestamp: now };
+    return me;
   }
 
   /**
@@ -115,6 +143,7 @@ class AuthService {
       } catch { /* offline sign-out still clears local state */ }
     }
     this.devSession = null;
+    this.meCache = null;
     await chrome.storage.local.remove(DEV_SESSION_KEY);
   }
 }

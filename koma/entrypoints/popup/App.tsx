@@ -74,7 +74,7 @@ export function App() {
         >
           <span
             aria-hidden="true"
-            className={`inline-block h-5 w-5 rounded-full bg-white shadow transition-transform ${popupEnabled ? 'translate-x-5.5' : 'translate-x-0.5'
+            className={`inline-block h-5 w-5 rounded-full bg-koma-sand-soft shadow transition-transform ${popupEnabled ? 'translate-x-5.5' : 'translate-x-0.5'
               }`}
           />
         </button>
@@ -117,12 +117,12 @@ export function App() {
           <label className="block text-[12px] text-koma-muted">
             Email
             <input value={email} onChange={(e) => setEmail(e.target.value)} required type="email" autoComplete="username"
-              className="mt-1 w-full rounded-lg border border-koma-border bg-white px-2.5 py-1.5 text-[13px] text-koma-ink outline-none focus:border-koma-accent" />
+              className="mt-1 w-full rounded-lg border border-koma-border bg-koma-sand-soft px-2.5 py-1.5 text-[13px] text-koma-ink outline-none focus:border-koma-accent" />
           </label>
           <label className="block text-[12px] text-koma-muted">
             Password
             <input value={password} onChange={(e) => setPassword(e.target.value)} required type="password" autoComplete="current-password"
-              className="mt-1 w-full rounded-lg border border-koma-border bg-white px-2.5 py-1.5 text-[13px] text-koma-ink outline-none focus:border-koma-accent" />
+              className="mt-1 w-full rounded-lg border border-koma-border bg-koma-sand-soft px-2.5 py-1.5 text-[13px] text-koma-ink outline-none focus:border-koma-accent" />
           </label>
           {error && <p className="text-[12px] text-koma-danger">{error}</p>}
           <div className="flex gap-2">

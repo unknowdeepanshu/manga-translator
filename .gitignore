@@ -31,3 +31,11 @@ test_imagepreview.txt
 backend/api_accounts_read.txt
 backend/pytest_output_full.txt
 backend/pytest_output.txt
+backend/test_summary.txt
+backend/test_results.txt
+backend/test_output.txt
+backend/full_test_output.txt
+test_results.txt
+test_results2.txt
+test_results3.txt
+test_results4.txt

@@ -80,6 +80,8 @@ def process(payload: dict[str, Any]):
 
     run_stage("detection", lambda: run_detection(DetectionOptions(image_id=image_id, language=source_lang)))
     run_stage("ocr", lambda: run_ocr(OcrOptions(image_id=image_id, language=source_lang)))
+
+    # SFX / branding / watermark regions were flagged and disabled inside run_ocr.
     run_stage("bubbles", lambda: bubbles_detect({"image_id": image_id, "speech_bubbles_only": speech_bubbles_only}))
     run_stage("panels", lambda: panels_detect({"image_id": image_id}))
     run_stage(

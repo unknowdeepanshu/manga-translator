@@ -10,6 +10,7 @@
     "zip": "wxt zip",
     "typecheck": "tsc --noEmit",
     "check:overlay": "node scripts/check-overlay-and-blob.mjs",
+    "check:source-filter": "node scripts/check-source-filter.mjs",
     "lint": "eslint entrypoints components services hooks stores types utils",
     "prepare": "wxt prepare"
   },

@@ -49,3 +49,55 @@ export function adjustForOverlap(
   }
   return { x, y: cy };
 }
+
+/** Minimum user-resized region size, in natural-image pixels. */
+export const MIN_RESIZED_WIDTH = 20;
+export const MIN_RESIZED_HEIGHT = 16;
+
+export type ResizeDirection = 'n' | 's' | 'e' | 'w' | 'ne' | 'nw' | 'se' | 'sw';
+
+/**
+ * Resize `start` by a pointer delta (in the same display-pixel space as
+ * `start`) for the given handle direction. Corners move both edges, side
+ * handles move only their own edge. West/north moves the origin so the
+ * opposite edge stays fixed. Dimensions being adjusted are clamped to the
+ * minima (callers pass display-space minima: naturalMin * scale), so a
+ * drag can never produce zero/negative sizes; unadjusted dimensions are
+ * left exactly as they started.
+ */
+export function resizeRect(
+  start: PlacedRect,
+  direction: ResizeDirection,
+  dx: number,
+  dy: number,
+  minWidth: number,
+  minHeight: number,
+): PlacedRect {
+  let left = start.x;
+  let top = start.y;
+  let right = start.x + start.width;
+  let bottom = start.y + start.height;
+  const movesWest = direction.includes('w');
+  const movesEast = direction.includes('e');
+  const movesNorth = direction.includes('n');
+  const movesSouth = direction.includes('s');
+  if (movesEast) right += dx;
+  if (movesWest) left += dx;
+  if (movesSouth) bottom += dy;
+  if (movesNorth) top += dy;
+  if (movesEast || movesWest) {
+    const minW = Math.max(1, minWidth);
+    if (right - left < minW) {
+      if (movesWest && !movesEast) left = right - minW;
+      else right = left + minW;
+    }
+  }
+  if (movesNorth || movesSouth) {
+    const minH = Math.max(1, minHeight);
+    if (bottom - top < minH) {
+      if (movesNorth && !movesSouth) top = bottom - minH;
+      else bottom = top + minH;
+    }
+  }
+  return { x: left, y: top, width: right - left, height: bottom - top };
+}

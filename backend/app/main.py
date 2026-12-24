@@ -34,6 +34,7 @@ from app.core import concurrency
 from app.core.errors import install_exception_handlers
 from app.core.logging import configure_logging
 from app.core.middleware import RequestContextMiddleware
+from app.services.ocr_engine import log_runtime_diagnostics
 
 ensure_dirs()
 configure_logging()
@@ -41,6 +42,10 @@ configure_logging()
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+    # Log the interpreter that actually booted this process: OCR failing
+    # with "No module named 'paddleocr'" means uvicorn was started with a
+    # bare/global python instead of backend\.venv\Scripts\python.exe.
+    log_runtime_diagnostics("backend startup")
     # Jobs left queued/processing by a previous process (crash/restart) are
     # resubmitted onto the bounded job pool. Recovery failure must never
     # block startup — the jobs simply stay pending and visible via /jobs.

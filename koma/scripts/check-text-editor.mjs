@@ -106,4 +106,13 @@ assert.ok(display.includes('visibility = "hidden"'), 'original hides via visibil
 assert.ok(!display.includes('img.src = translatedUrl'), 'original img src must not be swapped');
 assert.ok(display.includes('resizedWidth'), 'layout must honor user-resized region boxes');
 
+// --- mouse resizing replaces numeric width/height entry; typography stays
+const editor = readFileSync(join(root, 'components/TextEditor.tsx'), 'utf8');
+assert.ok(!editor.includes('Text region width'), 'width number input must be removed');
+assert.ok(!editor.includes('Text region height'), 'height number input must be removed');
+assert.ok(editor.includes('aria-label="Bold"') && editor.includes('aria-label="Italic"'), 'bold/italic controls stay');
+assert.ok(editor.includes('aria-label="Font family (global)"'), 'font family control stays');
+assert.ok(editor.includes('aria-label="Text alignment"'), 'alignment control stays');
+assert.ok(editor.includes('Decrease font size'), 'font size controls stay');
+
 console.log('text-editor store + wiring regression checks: PASS');

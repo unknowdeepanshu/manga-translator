@@ -13,6 +13,7 @@ from app.services.bubble_ocr import (
     refine_ocr_with_bubbles,
     text_quality,
 )
+from app.services.region_classifier import classify_region
 from app.services.image_composer import debug_overlay
 from app.services.image_preprocessing import ocr_variants
 from app.services.ocr_engine import recognize_image
@@ -192,6 +193,8 @@ def _run_ocr_impl(options: OcrOptions):
         segmentation = metadata
         return regions
 
+    t0 = timed()
+    model_t0 = timed()
     if requested_language.strip().lower() == "auto":
         saved_detection = meta.get("language_detection")
         if meta.get("source_lang") != "auto" and saved_detection:
@@ -229,7 +232,7 @@ def _run_ocr_impl(options: OcrOptions):
         if meta.get("source_lang") != lang:
             meta["source_lang"] = lang
             store.save_meta(options.image_id, meta)
-    t0 = timed()
+    model_elapsed = round((timed() - model_t0) * 1000, 1)
     original_image = read_image_bgr(meta["original_path"])
     original_height, original_width = original_image.shape[:2]
     scale_x = original_width / image.shape[1]
@@ -264,18 +267,24 @@ def _run_ocr_impl(options: OcrOptions):
             }
         )
 
+    bubble_t0 = timed()
     bubbles: list[dict] = []
     bubble_diagnostics = None
+    bubble_detection_ms = 0
+    bubble_refine_ms = 0
     if (options.bubble_refinement or options.region_type_detection) and not options.region_ids:
         try:
             bubbles, bubble_warnings = detect_bubbles_segmented(
                 image, working, detector=detect_bubbles
             )
             warnings.extend(bubble_warnings)
+            bubble_detection_ms = round((timed() - bubble_t0) * 1000, 1)
             if options.bubble_refinement:
+                b_refine_t0 = timed()
                 working, refine_warnings, bubble_diagnostics = refine_ocr_with_bubbles(
                     image, working, bubbles, lang, options.confidence_threshold
                 )
+                bubble_refine_ms = round((timed() - b_refine_t0) * 1000, 1)
                 warnings.extend(refine_warnings)
             if options.region_type_detection:
                 working, match_warnings = match_regions_to_bubbles(
@@ -287,6 +296,8 @@ def _run_ocr_impl(options: OcrOptions):
                 warnings.extend(match_warnings)
         except Exception as exc:  # noqa: BLE001
             warnings.append(f"Speech-bubble OCR refinement was skipped: {exc}")
+            bubble_detection_ms = 0
+            bubble_refine_ms = 0
 
     bubble_region_ids = set(
         (bubble_diagnostics or {}).get("handled_region_ids") or []
@@ -340,6 +351,17 @@ def _run_ocr_impl(options: OcrOptions):
             }
         )
 
+    # ── Classify each region (SFX / branding / dialogue) ──────────────
+    prev_texts: list[str] = []
+    for region in regions:
+        classify_region(
+            region,
+            image_width=original_width,
+            image_height=original_height,
+            prev_texts=prev_texts,
+        )
+        prev_texts.append(region.get("text") or "")
+
     if options.region_ids:
         allow = set(options.region_ids)
         regions = [r for r in regions if r["region_id"] in allow]
@@ -361,6 +383,9 @@ def _run_ocr_impl(options: OcrOptions):
         "warnings": warnings,
         "segmentation": segmentation,
         "bubble_refinement": bubble_diagnostics,
+        "bubble_detection_ms": bubble_detection_ms if 'bubble_detection_ms' in dir() else 0,
+        "bubble_refine_ms": bubble_refine_ms if 'bubble_refine_ms' in dir() else 0,
+        "model_init_ms": model_elapsed,
         "language_detection": (
             {key: value for key, value in language_detection.items() if key != "regions"}
             if language_detection

@@ -287,45 +287,7 @@ export function TextEditor(p: Props) {
             Reset position
           </button>
         </div>
-        <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
-          <label className="text-[11px] text-koma-muted">
-            Width
-            <input
-              type="number"
-              min={20}
-              disabled={!selectedRegion || !selectedCandidate}
-              value={selectedRegion?.resizedWidth ?? ''}
-              placeholder={selectedRegion ? String(Math.round(selectedRegion.width)) : ''}
-              onChange={(e) => {
-                const v = Number(e.target.value);
-                if (selectedRegion && selectedCandidate && Number.isFinite(v) && v >= 20) {
-                  p.onChangeRegion(selectedCandidate.id, selectedRegion.id, { resizedWidth: v });
-                }
-              }}
-              aria-label="Text region width (image pixels)"
-              className="ml-1 w-16 rounded bg-koma-sand-soft px-1 py-0.5 text-[11px] ring-1 ring-koma-border disabled:opacity-40"
-            />
-          </label>
-          <label className="text-[11px] text-koma-muted">
-            Height
-            <input
-              type="number"
-              min={16}
-              disabled={!selectedRegion || !selectedCandidate}
-              value={selectedRegion?.resizedHeight ?? ''}
-              placeholder={selectedRegion ? String(Math.round(selectedRegion.height)) : ''}
-              onChange={(e) => {
-                const v = Number(e.target.value);
-                if (selectedRegion && selectedCandidate && Number.isFinite(v) && v >= 16) {
-                  p.onChangeRegion(selectedCandidate.id, selectedRegion.id, { resizedHeight: v });
-                }
-              }}
-              aria-label="Text region height (image pixels)"
-              className="ml-1 w-16 rounded bg-koma-sand-soft px-1 py-0.5 text-[11px] ring-1 ring-koma-border disabled:opacity-40"
-            />
-          </label>
-        </div>
-        <p className="mt-1 text-[10px] text-koma-muted">Or drag the selected text directly on the image; resize from its corner in the large preview.</p>
+        <p className="mt-1.5 text-[10px] text-koma-muted">Or drag the selected text directly on the image; drag its edges or corners in the large preview or panel thumbnail to resize it.</p>
       </div>
 
       <div className="flex flex-wrap items-center gap-1.5">

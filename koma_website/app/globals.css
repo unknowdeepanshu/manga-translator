@@ -1,0 +1,58 @@
+@import "tailwindcss";
+
+/* Koma brand tokens — copied from the Chrome extension (koma/styles/globals.css)
+   so the website and the extension share one visual identity. */
+@theme {
+  --color-koma-bg: #111114;
+  --color-koma-panel: #1a1a20;
+  --color-koma-ink: #f4f4f5;
+  --color-koma-muted: #a1a1aa;
+  --color-koma-sand: #2d2d35;
+  --color-koma-sand-soft: #24242c;
+  --color-koma-accent: #a78bfa;
+  --color-koma-accent-dark: #8b5cf6;
+  --color-koma-border: #33333d;
+  --color-koma-danger: #ef4444;
+  --font-koma: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+}
+
+@layer base {
+  html {
+    scroll-behavior: smooth;
+  }
+
+  body {
+    @apply bg-koma-bg font-koma text-koma-ink antialiased;
+  }
+
+  ::selection {
+    background: var(--color-koma-accent);
+    color: #111114;
+  }
+
+  :focus-visible {
+    outline: 2px solid var(--color-koma-accent);
+    outline-offset: 2px;
+  }
+
+  ::-webkit-scrollbar {
+    width: 10px;
+    height: 10px;
+  }
+  ::-webkit-scrollbar-thumb {
+    background: var(--color-koma-sand);
+    border-radius: 8px;
+  }
+  ::-webkit-scrollbar-thumb:hover {
+    background: var(--color-koma-border);
+  }
+  ::-webkit-scrollbar-track {
+    background: var(--color-koma-bg);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
+}

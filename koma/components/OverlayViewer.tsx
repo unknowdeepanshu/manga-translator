@@ -1,7 +1,16 @@
 import { useEffect, useRef, useState, type CSSProperties } from 'react';
 import type { CandidateSnapshot } from '~/stores/image-store';
 import { cssForRegion, regionPlacements } from '~/services/translated-display';
-import { KButton } from './ui';
+import { imageSourceOf } from '~/types/image';
+import {
+  MIN_RESIZED_HEIGHT,
+  MIN_RESIZED_WIDTH,
+  resizeRect,
+  type PlacedRect,
+  type ResizeDirection,
+} from '~/utils/overlay-geometry';
+import { KButton, SourceBadge } from './ui';
+import { ResizeHandles } from './ResizeHandles';
 
 /** Converts a cssForRegion() declaration string into a React style object. */
 function cssTextToStyle(cssText: string): CSSProperties {
@@ -24,18 +33,20 @@ interface Props {
   onSelectRegion?: (regionId: string) => void;
   /** Natural-image-pixel offsets, committed once at drag end. */
   onMoveRegion?: (regionId: string, offsetX: number, offsetY: number) => void;
-  /** Natural-image-pixel box size, committed once at resize-drag end. */
-  onResizeRegion?: (regionId: string, width: number, height: number) => void;
+  /** Natural-image-pixel box size + position offset, committed once at resize-drag end. */
+  onResizeRegion?: (regionId: string, width: number, height: number, offsetX: number, offsetY: number) => void;
 }
 
 interface ResizeDrag {
   regionId: string;
+  direction: ResizeDirection;
   startX: number;
   startY: number;
-  baseWidth: number;
-  baseHeight: number;
-  dx: number;
-  dy: number;
+  /** Display-space rect at drag start (position includes overlap adjustment). */
+  startRect: PlacedRect;
+  rect: PlacedRect;
+  baseOffsetX: number;
+  baseOffsetY: number;
   moved: boolean;
 }
 
@@ -129,6 +140,62 @@ export function OverlayViewer({ candidate, selectedRegionId, onClose, onEditRegi
     setDrag(null);
   };
 
+  // 8-handle resize: preview rect updates live (display px via resizeRect);
+  // on release, commit natural-px size + offset delta (west/north drags move
+  // the box origin, so the offset changes too). Pointer capture on the
+  // handle keeps move/up flowing outside the element; up/cancel clear state.
+  const onResizeHandleDown = (e: React.PointerEvent, regionId: string, direction: ResizeDirection) => {
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+    const pl = placements.find((p) => p.r.id === regionId);
+    if (!pl) return;
+    onSelectRegion?.(regionId);
+    (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+    const rect = { x: pl.x, y: pl.y, width: pl.layout.width, height: pl.layout.height };
+    setResizeDrag({
+      regionId,
+      direction,
+      startX: e.clientX,
+      startY: e.clientY,
+      startRect: rect,
+      rect: { ...rect },
+      baseOffsetX: pl.r.offsetX ?? 0,
+      baseOffsetY: pl.r.offsetY ?? 0,
+      moved: false,
+    });
+  };
+  const onResizeHandleMove = (e: React.PointerEvent) => {
+    if (!resizeDrag) return;
+    const dx = e.clientX - resizeDrag.startX;
+    const dy = e.clientY - resizeDrag.startY;
+    setResizeDrag({
+      ...resizeDrag,
+      rect: resizeRect(
+        resizeDrag.startRect,
+        resizeDrag.direction,
+        dx,
+        dy,
+        MIN_RESIZED_WIDTH * scale,
+        MIN_RESIZED_HEIGHT * scale,
+      ),
+      moved: resizeDrag.moved || Math.hypot(dx, dy) > 3,
+    });
+  };
+  const onResizeHandleUp = () => {
+    if (!resizeDrag) return;
+    if (resizeDrag.moved) {
+      justDragged.current = true;
+      onResizeRegion?.(
+        resizeDrag.regionId,
+        Math.max(MIN_RESIZED_WIDTH, Math.round(resizeDrag.rect.width / scale)),
+        Math.max(MIN_RESIZED_HEIGHT, Math.round(resizeDrag.rect.height / scale)),
+        Math.round(resizeDrag.baseOffsetX + (resizeDrag.rect.x - resizeDrag.startRect.x) / scale),
+        Math.round(resizeDrag.baseOffsetY + (resizeDrag.rect.y - resizeDrag.startRect.y) / scale),
+      );
+    }
+    setResizeDrag(null);
+  };
+  const onResizeHandleCancel = () => setResizeDrag(null);
+
   return (
     <div
       className="fixed inset-0 z-[2147483647] flex items-center justify-center bg-black/60 p-4"
@@ -142,6 +209,7 @@ export function OverlayViewer({ candidate, selectedRegionId, onClose, onEditRegi
           <span className="ml-3 text-[11px] text-koma-muted">
             {Math.round(naturalW)}×{Math.round(naturalH)} · {regions.length} region{regions.length === 1 ? '' : 's'}
           </span>
+          <SourceBadge source={imageSourceOf(candidate)} variant="inline" className="ml-2" />
           <KButton variant="ghost" className="ml-3" onClick={onClose}>Close</KButton>
         </div>
 
@@ -163,9 +231,11 @@ export function OverlayViewer({ candidate, selectedRegionId, onClose, onEditRegi
             const dx = dragging ? drag.dx : 0;
             const dy = dragging ? drag.dy : 0;
             const selected = selectedRegionId === r.id;
-            const resizing = resizeDrag?.regionId === r.id && resizeDrag.moved;
-            const dispW = layout.width + (resizing ? resizeDrag.dx : 0);
-            const dispH = layout.height + (resizing ? resizeDrag.dy : 0);
+            const resizing = resizeDrag?.regionId === r.id ? resizeDrag : null;
+            const dispLeft = resizing ? resizing.rect.x : x + dx;
+            const dispTop = resizing ? resizing.rect.y : y + dy;
+            const dispW = resizing ? resizing.rect.width : layout.width;
+            const dispH = resizing ? resizing.rect.height : layout.height;
             return (
               <button
                 key={r.id}
@@ -184,8 +254,8 @@ export function OverlayViewer({ candidate, selectedRegionId, onClose, onEditRegi
                 style={{
                   ...cssTextToStyle(cssForRegion(
                     r, layout.direction, scale, scale,
-                    layout.fontSize, Math.max(10, dispW), Math.max(10, dispH),
-                    x + dx, y + dy,
+                    layout.fontSize, Math.max(2, dispW), Math.max(2, dispH),
+                    dispLeft, dispTop,
                   )),
                   background: selected ? 'rgba(167,139,250,0.14)' : 'transparent',
                   border: 0,
@@ -197,48 +267,11 @@ export function OverlayViewer({ candidate, selectedRegionId, onClose, onEditRegi
               >
                 {r.text}
                 {selected && (
-                  <span
-                    role="button"
-                    tabIndex={-1}
-                    aria-label="Resize text region"
-                    title="Drag to resize"
-                    className="absolute right-0 bottom-0 h-3.5 w-3.5 cursor-nwse-resize rounded-br bg-koma-accent/90"
-                    style={{ touchAction: 'none' }}
-                    onPointerDown={(e) => {
-                      e.stopPropagation();
-                      onSelectRegion?.(r.id);
-                      (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
-                      setResizeDrag({
-                        regionId: r.id,
-                        startX: e.clientX,
-                        startY: e.clientY,
-                        baseWidth: r.resizedWidth ?? layout.width / scale,
-                        baseHeight: r.resizedHeight ?? layout.height / scale,
-                        dx: 0,
-                        dy: 0,
-                        moved: false,
-                      });
-                    }}
-                    onPointerMove={(e) => {
-                      if (!resizeDrag || resizeDrag.regionId !== r.id) return;
-                      const rdx = e.clientX - resizeDrag.startX;
-                      const rdy = e.clientY - resizeDrag.startY;
-                      setResizeDrag({ ...resizeDrag, dx: rdx, dy: rdy, moved: resizeDrag.moved || Math.hypot(rdx, rdy) > 3 });
-                    }}
-                    onPointerUp={() => {
-                      if (!resizeDrag || resizeDrag.regionId !== r.id) return;
-                      if (resizeDrag.moved) {
-                        justDragged.current = true;
-                        onResizeRegion?.(
-                          r.id,
-                          Math.max(20, Math.round(resizeDrag.baseWidth + resizeDrag.dx / scale)),
-                          Math.max(16, Math.round(resizeDrag.baseHeight + resizeDrag.dy / scale)),
-                        );
-                      }
-                      setResizeDrag(null);
-                    }}
-                    onPointerCancel={() => setResizeDrag(null)}
-                    onClick={(e) => { e.stopPropagation(); justDragged.current = resizeDrag !== null; }}
+                  <ResizeHandles
+                    onHandlePointerDown={(dir, e) => onResizeHandleDown(e, r.id, dir)}
+                    onHandlePointerMove={onResizeHandleMove}
+                    onHandlePointerUp={onResizeHandleUp}
+                    onHandlePointerCancel={onResizeHandleCancel}
                   />
                 )}
               </button>
@@ -246,7 +279,7 @@ export function OverlayViewer({ candidate, selectedRegionId, onClose, onEditRegi
           })}
         </div>
         <p className="text-center text-[11px] text-white/80">
-          Click a region to edit it in the Text Editor, or drag it to move it. Edits update the overlay without reprocessing the image.
+          Click a region to edit it in the Text Editor, drag it to move it, or drag its edges or corners to resize it. Edits update the overlay without reprocessing the image.
         </p>
       </div>
     </div>

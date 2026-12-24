@@ -1,5 +1,6 @@
 import type { CandidateSnapshot } from '~/stores/image-store';
-import { KButton } from './ui';
+import { imageSourceOf } from '~/types/image';
+import { KButton, SourceBadge } from './ui';
 
 interface Props {
   candidates: CandidateSnapshot[];
@@ -41,6 +42,7 @@ export function TranslationProgress({ candidates, onCancel, onDone, finished }: 
               <span className="h-4 w-4 shrink-0 rounded-full bg-koma-sand" />
             )}
             <span className="truncate">Image {i + 1}</span>
+            <SourceBadge source={imageSourceOf(c)} variant="inline" />
             <span className={`ml-auto shrink-0 ${failed.some((f) => f.id === c.id) ? 'text-koma-danger' : 'text-koma-muted'}`}>
               {c.status === 'done' ? 'Done' : c.progressLabel ?? c.status}
             </span>

@@ -18,12 +18,14 @@ import { CAPTURE_VISIBILITY_EVENT, extractImage, downloadOriginal } from '~/serv
 import {
   EDIT_REGION_EVENT,
   MOVE_REGION_EVENT,
+  RESIZE_REGION_EVENT,
   SELECT_REGION_EVENT,
   highlightSelectedRegion,
   renderRegionOverlay,
   setShowingOriginal,
   type EditRegionEventDetail,
   type MoveRegionEventDetail,
+  type ResizeRegionEventDetail,
 } from '~/services/translated-display';
 import { ScreenshotOverlay } from './ScreenshotOverlay';
 import { ManualCapture } from './ManualCapture';
@@ -333,8 +335,10 @@ function KomaActive() {
     applyRegionEdit(candidateId, regionId, { offsetX, offsetY });
   }, [applyRegionEdit]);
 
-  const handleResizeRegion = useCallback((candidateId: string, regionId: string, width: number, height: number) => {
-    applyRegionEdit(candidateId, regionId, { resizedWidth: width, resizedHeight: height });
+  const handleResizeRegion = useCallback((candidateId: string, regionId: string, width: number, height: number, offsetX: number, offsetY: number) => {
+    // West/north handle drags also move the box origin, so the offset
+    // (already image-relative natural px) is committed with the new size.
+    applyRegionEdit(candidateId, regionId, { resizedWidth: width, resizedHeight: height, offsetX, offsetY });
   }, [applyRegionEdit]);
 
   /** Manual screenshot recovery finished: store the stitched blob and enter
@@ -429,7 +433,7 @@ function KomaActive() {
   const handleCloseView = useCallback(() => setViewingCandidateId(undefined), []);
 
   // Page overlays dispatch these: click opens the editor, pointerdown
-  // selects, drag-end commits the new natural-pixel position.
+  // selects, drag-end commits the new natural-pixel position/size.
   useEffect(() => {
     const onEdit = (event: Event) => {
       const detail = (event as CustomEvent<EditRegionEventDetail>).detail;
@@ -446,15 +450,24 @@ function KomaActive() {
         handleMoveRegion(detail.candidateId, detail.regionId, detail.offsetX, detail.offsetY);
       }
     };
+    const onResize = (event: Event) => {
+      const detail = (event as CustomEvent<ResizeRegionEventDetail>).detail;
+      if (detail?.candidateId && detail?.regionId) {
+        selectRegion(detail.candidateId, detail.regionId);
+        handleResizeRegion(detail.candidateId, detail.regionId, detail.width, detail.height, detail.offsetX, detail.offsetY);
+      }
+    };
     window.addEventListener(EDIT_REGION_EVENT, onEdit);
     window.addEventListener(SELECT_REGION_EVENT, onSelect);
     window.addEventListener(MOVE_REGION_EVENT, onMove);
+    window.addEventListener(RESIZE_REGION_EVENT, onResize);
     return () => {
       window.removeEventListener(EDIT_REGION_EVENT, onEdit);
       window.removeEventListener(SELECT_REGION_EVENT, onSelect);
       window.removeEventListener(MOVE_REGION_EVENT, onMove);
+      window.removeEventListener(RESIZE_REGION_EVENT, onResize);
     };
-  }, [handleOpenEditor, handleMoveRegion, selectRegion]);
+  }, [handleOpenEditor, handleMoveRegion, handleResizeRegion, selectRegion]);
 
   return (
     <div className="koma-root pointer-events-none" data-koma-ui="root" style={{ pointerEvents: 'none' }}>

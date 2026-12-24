@@ -3,7 +3,11 @@ import { editorStore } from "~/stores/editor-store";
 import type { TextRegion } from "~/types/image";
 import {
   adjustForOverlap,
+  resizeRect,
+  MIN_RESIZED_HEIGHT,
+  MIN_RESIZED_WIDTH,
   type PlacedRect,
+  type ResizeDirection,
 } from "~/utils/overlay-geometry";
 
 export { adjustForOverlap, rectsOverlap } from "~/utils/overlay-geometry";
@@ -31,6 +35,8 @@ export const SELECT_REGION_EVENT = "koma:select-region";
 /** Fired on drag end with natural-image-pixel offsets (image-relative, so
  *  positions survive display scaling, browser zoom and DPR changes). */
 export const MOVE_REGION_EVENT = "koma:move-region";
+/** Fired on resize-handle drag end with natural-image-pixel size + offsets. */
+export const RESIZE_REGION_EVENT = "koma:resize-region";
 
 export interface EditRegionEventDetail {
   candidateId: string;
@@ -42,10 +48,155 @@ export interface MoveRegionEventDetail extends EditRegionEventDetail {
   offsetY: number;
 }
 
+export interface ResizeRegionEventDetail extends EditRegionEventDetail {
+  width: number;
+  height: number;
+  offsetX: number;
+  offsetY: number;
+}
+
+/**
+ * Page-overlay resize handles: the DOM counterpart of ResizeHandles.tsx
+ * (same 8 inside-anchored handles, cursors and styling; inline styles
+ * because page overlays live outside the shadow stylesheet). Geometry
+ * comes from the shared resizeRect(); the box is restyled live during the
+ * drag and the natural-px size+offset is committed once on pointerup via
+ * RESIZE_REGION_EVENT (window listeners removed on up/cancel).
+ */
+const RESIZE_HANDLE_DEFS: {
+  direction: ResizeDirection;
+  label: string;
+  cursor: string;
+  left: string;
+  top: string;
+  transform: string;
+}[] = [
+  { direction: 'nw', label: 'top-left corner', cursor: 'nwse-resize', left: '0%', top: '0%', transform: 'translate(0, 0)' },
+  { direction: 'n', label: 'top edge', cursor: 'ns-resize', left: '50%', top: '0%', transform: 'translate(-50%, 0)' },
+  { direction: 'ne', label: 'top-right corner', cursor: 'nesw-resize', left: '100%', top: '0%', transform: 'translate(-100%, 0)' },
+  { direction: 'e', label: 'right edge', cursor: 'ew-resize', left: '100%', top: '50%', transform: 'translate(-100%, -50%)' },
+  { direction: 'se', label: 'bottom-right corner', cursor: 'nwse-resize', left: '100%', top: '100%', transform: 'translate(-100%, -100%)' },
+  { direction: 's', label: 'bottom edge', cursor: 'ns-resize', left: '50%', top: '100%', transform: 'translate(-50%, -100%)' },
+  { direction: 'sw', label: 'bottom-left corner', cursor: 'nesw-resize', left: '0%', top: '100%', transform: 'translate(0, -100%)' },
+  { direction: 'w', label: 'left edge', cursor: 'ew-resize', left: '0%', top: '50%', transform: 'translate(0, -50%)' },
+];
+
+function removeResizeHandles(d: HTMLElement) {
+  d.querySelectorAll(":scope > [data-koma-resize-handle]").forEach((n) => n.remove());
+  delete d.dataset.komaHandles;
+}
+
+function addResizeHandles(d: HTMLElement) {
+  if (d.dataset.komaHandles === "1") return;
+  const startRect: PlacedRect = {
+    x: Number(d.dataset.komaX ?? 0),
+    y: Number(d.dataset.komaY ?? 0),
+    width: Number(d.dataset.komaWidth ?? 0),
+    height: Number(d.dataset.komaHeight ?? 0),
+  };
+  if (!(startRect.width > 0) || !(startRect.height > 0)) return;
+  const scaleX = Number(d.dataset.komaScaleX ?? 1) || 1;
+  const scaleY = Number(d.dataset.komaScaleY ?? 1) || 1;
+  const baseOffsetX = Number(d.dataset.komaOffsetX ?? 0) || 0;
+  const baseOffsetY = Number(d.dataset.komaOffsetY ?? 0) || 0;
+  const candidateId = d.dataset.komaCandidateId ?? "";
+  const regionId = d.dataset.komaRegionId ?? "";
+  d.dataset.komaHandles = "1";
+  for (const def of RESIZE_HANDLE_DEFS) {
+    const h = document.createElement("span");
+    h.dataset.komaResizeHandle = def.direction;
+    h.setAttribute("role", "button");
+    h.title = "Drag to resize";
+    h.setAttribute("aria-label", `Resize text region (${def.label})`);
+    h.style.cssText =
+      `position:absolute;z-index:10;box-sizing:border-box;width:12px;height:12px;` +
+      `border:2px solid #8b5cf6;border-radius:2px;background:#fff;` +
+      `box-shadow:0 1px 3px rgba(0,0,0,0.35);cursor:${def.cursor};touch-action:none;` +
+      `left:${def.left};top:${def.top};transform:${def.transform};pointer-events:auto;`;
+    let active = false;
+    let moved = false;
+    let startX = 0;
+    let startY = 0;
+    let rect: PlacedRect = startRect;
+    const cleanup = () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointercancel", onCancel);
+    };
+    const onMove = (e: PointerEvent) => {
+      if (!active) return;
+      const dx = e.clientX - startX;
+      const dy = e.clientY - startY;
+      if (!moved && Math.hypot(dx, dy) <= 3) return;
+      moved = true;
+      rect = resizeRect(
+        startRect,
+        def.direction,
+        dx,
+        dy,
+        MIN_RESIZED_WIDTH * scaleX,
+        MIN_RESIZED_HEIGHT * scaleY,
+      );
+      d.style.left = `${rect.x}px`;
+      d.style.top = `${rect.y}px`;
+      d.style.width = `${rect.width}px`;
+      d.style.height = `${rect.height}px`;
+      d.style.cursor = def.cursor;
+    };
+    const onUp = () => {
+      if (!active) return;
+      active = false;
+      cleanup();
+      if (moved) {
+        window.dispatchEvent(
+          new CustomEvent<ResizeRegionEventDetail>(RESIZE_REGION_EVENT, {
+            detail: {
+              candidateId,
+              regionId,
+              width: Math.max(MIN_RESIZED_WIDTH, Math.round(rect.width / scaleX)),
+              height: Math.max(MIN_RESIZED_HEIGHT, Math.round(rect.height / scaleY)),
+              offsetX: Math.round(baseOffsetX + (rect.x - startRect.x) / scaleX),
+              offsetY: Math.round(baseOffsetY + (rect.y - startRect.y) / scaleY),
+            },
+          }),
+        );
+      }
+    };
+    const onCancel = () => {
+      if (!active) return;
+      active = false;
+      cleanup();
+      // No commit on cancel: restore the pre-drag box exactly.
+      d.style.left = `${startRect.x}px`;
+      d.style.top = `${startRect.y}px`;
+      d.style.width = `${startRect.width}px`;
+      d.style.height = `${startRect.height}px`;
+    };
+    h.addEventListener("pointerdown", (e) => {
+      if (e.pointerType === "mouse" && e.button !== 0) return;
+      e.stopPropagation();
+      e.preventDefault();
+      active = true;
+      moved = false;
+      rect = startRect;
+      startX = e.clientX;
+      startY = e.clientY;
+      window.addEventListener("pointermove", onMove);
+      window.addEventListener("pointerup", onUp);
+      window.addEventListener("pointercancel", onCancel);
+    });
+    h.addEventListener("click", (e) => {
+      e.stopPropagation();
+      e.preventDefault();
+    });
+    d.appendChild(h);
+  }
+}
+
 /**
  * Mark the selected region in every live page overlay without re-rendering
- * (re-rendering would destroy the element mid-drag). React surfaces get
- * their selection border from props instead.
+ * (re-rendering would destroy the element mid-drag), and show/hide its
+ * resize handles. React surfaces get their selection border from props.
  */
 export function highlightSelectedRegion(candidateId?: string, regionId?: string) {
   document
@@ -56,6 +207,8 @@ export function highlightSelectedRegion(candidateId?: string, regionId?: string)
       el.style.outline = selected ? "2px solid #8b5cf6" : "";
       el.style.outlineOffset = selected ? "1px" : "";
       el.style.background = selected ? "rgba(167,139,250,0.14)" : "";
+      if (selected) addResizeHandles(el);
+      else removeResizeHandles(el);
     });
 }
 
@@ -410,8 +563,8 @@ export function renderRegionOverlay(c: CandidateRecord) {
     d.textContent = r.text;
     d.title =
       r.originalText ?
-        `Original: ${r.originalText}\nClick to edit, drag to move`
-      : "Click to edit, drag to move";
+        `Original: ${r.originalText}\nClick to edit, drag to move or resize`
+      : "Click to edit, drag to move or resize";
     d.dataset.komaRegionId = r.id;
     d.dataset.komaCandidateId = c.id;
     // Record the final (post-overlap-adjustment) geometry for diagnostics
@@ -420,11 +573,19 @@ export function renderRegionOverlay(c: CandidateRecord) {
     d.dataset.komaY = String(Math.round(y));
     d.dataset.komaWidth = String(Math.round(width));
     d.dataset.komaHeight = String(Math.round(height));
+    // Resize handles (added on selection) read their drag geometry/scale
+    // back from these datasets, surviving selection changes without a
+    // re-render destroying the element mid-drag.
+    d.dataset.komaScaleX = String(scaleX);
+    d.dataset.komaScaleY = String(scaleY);
+    d.dataset.komaOffsetX = String(r.offsetX ?? 0);
+    d.dataset.komaOffsetY = String(r.offsetY ?? 0);
     const sel = editorStore.state.selected;
     const isSelected = sel?.candidateId === c.id && sel?.regionId === r.id;
     d.style.cssText =
       cssForRegion(r, direction, scaleX, scaleY, fontSize, width, height, x, y) +
       (isSelected ? ";outline:2px solid #8b5cf6;outline-offset:1px;background:rgba(167,139,250,0.14)" : "");
+    if (isSelected) addResizeHandles(d);
 
     // Drag to move: pointerdown selects, movement >3px drags. The element is
     // moved locally during the drag (no re-render, so capture is preserved);

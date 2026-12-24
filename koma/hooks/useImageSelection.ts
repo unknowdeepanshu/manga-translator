@@ -13,8 +13,13 @@ export function useImageSelection() {
     imageStore.patch(id, { selected });
   }, []);
 
-  const selectAll = useCallback(() => {
-    imageStore.list().forEach((c) => imageStore.patch(c.id, { selected: true }));
+  /** Select all images, or only `ids` when given (source-filtered view). */
+  const selectAll = useCallback((ids?: string[]) => {
+    if (ids) {
+      ids.forEach((id) => imageStore.patch(id, { selected: true }));
+    } else {
+      imageStore.list().forEach((c) => imageStore.patch(c.id, { selected: true }));
+    }
   }, []);
 
   const selectNone = useCallback(() => {

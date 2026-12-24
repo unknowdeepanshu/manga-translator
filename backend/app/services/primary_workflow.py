@@ -7,6 +7,7 @@ import cv2
 import numpy as np
 
 from app.core import concurrency as _concurrency
+from app.storage.local_storage import timed
 from app.services.region_normalization import (
     language_label,
     normalize_region_type,
@@ -203,8 +204,12 @@ def run_text_removal_job(
     parent around dispatch in the async path, and in the child here — the
     binding constraint is the configured worker/slot count either way.
     """
+    stage_t0 = timed()
     with _concurrency.inpaint_sync_slot():
-        return _run_text_removal_job_impl(image_bgr, regions, options, stored_bubbles)
+        result = _run_text_removal_job_impl(image_bgr, regions, options, stored_bubbles)
+    removal_elapsed = round((timed() - stage_t0) * 1000, 1)
+    result["processing_time_ms"] = removal_elapsed
+    return result
 
 
 def _run_text_removal_job_impl(

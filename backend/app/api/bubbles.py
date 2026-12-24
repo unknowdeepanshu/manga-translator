@@ -71,6 +71,7 @@ def _sync_ocr_speech_filter(
                 matched.get("region_type") == "speech_bubble"
                 and matched.get("bubble_id") is not None
             )
+            is_speech = is_speech and not (region.get("non_story_excluded") and not region.get("user_selected"))
             region["enabled"] = is_speech
             matched["enabled"] = is_speech
         else:
@@ -78,8 +79,9 @@ def _sync_ocr_speech_filter(
             # including non-speech lettering and regions whose bubble match
             # failed.  A previous explicit filtered run must not keep regions
             # hidden once filtering is turned back off.
-            region["enabled"] = True
-            matched["enabled"] = True
+            keep_off = bool(region.get("non_story_excluded")) and not region.get("user_selected")
+            region["enabled"] = not keep_off
+            matched["enabled"] = not keep_off
     store.save_json(image_id, "ocr.json", ocr)
 
 

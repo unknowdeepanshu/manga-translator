@@ -1,4 +1,4 @@
-import { useRef } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type { CandidateSnapshot } from '~/stores/image-store';
 import type { PanelStep } from '~/stores/translation-store';
 import type { EditorScope, SelectedRegionRef } from '~/stores/editor-store';
@@ -10,6 +10,8 @@ import { TextEditor, type RegionEdit } from './TextEditor';
 import { CreditDisplay } from './CreditDisplay';
 import { OverlayViewer } from './OverlayViewer';
 import { KButton, KomaLogo } from './ui';
+import { countByCollection, countBySource, filterByCollection, matchesCollection, type ImageCollection } from '~/types/image';
+import { CameraIcon, GlobeIcon, ImageIcon, LanguagesIcon, RefreshCwIcon, SearchIcon } from './icons';
 
 interface Props {
   open: boolean;
@@ -34,7 +36,8 @@ interface Props {
   onDrag: (dx: number, dy: number) => void;
   onDragEnd: () => void;
   onToggle: (id: string) => void;
-  onSelectAll: () => void;
+  /** Select the given image ids (the currently filtered/visible ones). */
+  onSelectAll: (ids: string[]) => void;
   onSelectNone: () => void;
   onAutoDetect: () => void;
   onScreenshot: () => void;
@@ -49,7 +52,7 @@ interface Props {
   onToggleEditor: () => void;
   onSelectRegion: (candidateId: string, regionId: string) => void;
   onMoveRegion: (candidateId: string, regionId: string, offsetX: number, offsetY: number) => void;
-  onResizeRegion: (candidateId: string, regionId: string, width: number, height: number) => void;
+  onResizeRegion: (candidateId: string, regionId: string, width: number, height: number, offsetX: number, offsetY: number) => void;
   onManualCapture: (id: string) => void;
   onMarkRegion: (id: string) => void;
   onView: (id: string) => void;
@@ -77,6 +80,27 @@ interface Props {
 export function ImageSelectionPanel(p: Props) {
   const dragRef = useRef<{ lastX: number; lastY: number } | null>(null);
 
+  // Collection tabs (display-only): Website / Koma by source, Translate by
+  // backend result (translated images also remain in their source tab).
+  // Filtering never deletes records or changes selections — hidden images
+  // keep their selected state in the underlying collection.
+  const [collectionFilter, setCollectionFilter] = useState<ImageCollection>('website');
+  const collectionCounts = countByCollection(p.candidates);
+  const websiteCount = collectionCounts.website;
+  const komaCount = collectionCounts.koma;
+  const translatedCount = collectionCounts.translated;
+  const selectedSourceCounts = countBySource(p.candidates.filter((c) => c.selected));
+  const selectedWebsiteCount = selectedSourceCounts.website;
+  const selectedKomaCount = selectedSourceCounts.koma;
+  const visibleCandidates = filterByCollection(p.candidates, collectionFilter);
+  // A newly captured Koma Image switches the view to it so the user sees
+  // the result of their screenshot instead of an unchanged Website list.
+  const prevKomaCountRef = useRef(komaCount);
+  useEffect(() => {
+    if (komaCount > prevKomaCountRef.current) setCollectionFilter('koma');
+    prevKomaCountRef.current = komaCount;
+  }, [komaCount]);
+
   if (!p.open) return null;
 
   const viewing = p.candidates.find((c) => c.id === p.viewingCandidateId);
@@ -87,7 +111,6 @@ export function ImageSelectionPanel(p: Props) {
   const firstTranslated = p.candidates.find((c) => c.translatedUrl);
   const activeCandidateId =
     p.selectedRegion?.candidateId ?? p.activeCandidateId ?? firstTranslated?.id;
-
   const onHeaderDown = (e: React.PointerEvent) => {
     // Never start a header drag from a control: setPointerCapture retargets the
     // subsequent click to the header, so the button's onClick would never fire.
@@ -144,9 +167,15 @@ export function ImageSelectionPanel(p: Props) {
             <button type="button" onClick={p.onClose} aria-label="Close panel" className="flex h-7 w-7 items-center justify-center rounded-lg text-koma-muted hover:bg-koma-sand-soft hover:text-koma-ink cursor-pointer">×</button>
           </div>
           <div className="flex gap-1.5 px-3 pb-2.5">
-            <KButton variant="secondary" className="flex-1" disabled={actionsDisabled} onClick={p.onAutoDetect}>Auto detect</KButton>
-            <KButton variant="secondary" className="flex-1" disabled={actionsDisabled} onClick={p.onScreenshot}>Screenshot</KButton>
-            <KButton variant="secondary" className="flex-1" disabled={actionsDisabled} onClick={p.onRescan}>Rescan</KButton>
+            <KButton variant="secondary" className="flex-1" style={{ paddingInline: 0 }} disabled={actionsDisabled} onClick={p.onAutoDetect} aria-label="Auto detect" title="Auto detect — detect images on this website">
+              <SearchIcon size={15} />
+            </KButton>
+            <KButton variant="secondary" className="flex-1" style={{ paddingInline: 0 }} disabled={actionsDisabled} onClick={p.onScreenshot} aria-label="Screenshot" title="Screenshot — capture a Koma Image from the page">
+              <CameraIcon size={15} />
+            </KButton>
+            <KButton variant="secondary" className="flex-1" style={{ paddingInline: 0 }} disabled={actionsDisabled} onClick={p.onRescan} aria-label="Rescan" title="Rescan — rescan this website for images">
+              <RefreshCwIcon size={15} />
+            </KButton>
           </div>
           {p.hasTranslated && (
             <div className="px-3 pb-2.5">
@@ -172,6 +201,8 @@ export function ImageSelectionPanel(p: Props) {
           <div className="koma-scroll min-h-0 flex-1 overflow-y-auto">
             <TranslationSettings
               selectedCount={p.selectedCount}
+              websiteCount={selectedWebsiteCount}
+              komaCount={selectedKomaCount}
               initialLang={p.targetLang}
               error={p.error}
               onConfirm={p.onConfirmTranslate}
@@ -197,9 +228,53 @@ export function ImageSelectionPanel(p: Props) {
               <h2 className="text-[12px] font-semibold">Detected images</h2>
               <span className="text-[11px] text-koma-muted">{p.selectedCount} selected</span>
               <span className="ml-auto flex gap-1">
-                <button type="button" onClick={p.onSelectAll} className="rounded px-1.5 py-0.5 text-[11px] text-koma-muted hover:bg-koma-sand-soft hover:text-koma-ink cursor-pointer">Select all</button>
+                <button type="button" onClick={() => p.onSelectAll(visibleCandidates.map((c) => c.id))} className="rounded px-1.5 py-0.5 text-[11px] text-koma-muted hover:bg-koma-sand-soft hover:text-koma-ink cursor-pointer">Select all</button>
                 <button type="button" onClick={p.onSelectNone} className="rounded px-1.5 py-0.5 text-[11px] text-koma-muted hover:bg-koma-sand-soft hover:text-koma-ink cursor-pointer">None</button>
               </span>
+            </div>
+            <div className="flex shrink-0 items-center gap-2 px-3 pt-2">
+              <div
+                role="radiogroup"
+                aria-label="Filter images by collection"
+                className="inline-flex rounded-lg border border-koma-border bg-koma-sand-soft p-0.5"
+              >
+                <button
+                  type="button"
+                  role="radio"
+                  aria-checked={collectionFilter === 'website'}
+                  onClick={() => setCollectionFilter('website')}
+                  title="Show only images from this website"
+                  className={`inline-flex items-center gap-1.5 rounded-md px-2 py-1 text-[11px] font-medium cursor-pointer ${collectionFilter === 'website' ? 'bg-koma-accent-dark text-white shadow-sm' : 'text-koma-muted hover:text-koma-ink'}`}
+                >
+                  <GlobeIcon size={12} />
+                  Website
+                  <span className={collectionFilter === 'website' ? 'opacity-80' : 'text-koma-muted'}>{websiteCount}</span>
+                </button>
+                <button
+                  type="button"
+                  role="radio"
+                  aria-checked={collectionFilter === 'koma'}
+                  onClick={() => setCollectionFilter('koma')}
+                  title="Show only Koma Images captured with Koma Screenshot"
+                  className={`inline-flex items-center gap-1.5 rounded-md px-2 py-1 text-[11px] font-medium cursor-pointer ${collectionFilter === 'koma' ? 'bg-koma-accent-dark text-white shadow-sm' : 'text-koma-muted hover:text-koma-ink'}`}
+                >
+                  <ImageIcon size={12} />
+                  Koma
+                  <span className={collectionFilter === 'koma' ? 'opacity-80' : 'text-koma-muted'}>{komaCount}</span>
+                </button>
+                <button
+                  type="button"
+                  role="radio"
+                  aria-checked={collectionFilter === 'translated'}
+                  onClick={() => setCollectionFilter('translated')}
+                  title="Show only translated images returned by the backend"
+                  className={`inline-flex items-center gap-1.5 rounded-md px-2 py-1 text-[11px] font-medium cursor-pointer ${collectionFilter === 'translated' ? 'bg-koma-accent-dark text-white shadow-sm' : 'text-koma-muted hover:text-koma-ink'}`}
+                >
+                  <LanguagesIcon size={12} />
+                  Translate
+                  <span className={collectionFilter === 'translated' ? 'opacity-80' : 'text-koma-muted'}>{translatedCount}</span>
+                </button>
+              </div>
             </div>
 
             <div className="koma-scroll min-h-0 flex-1 overflow-y-auto px-3 py-2">
@@ -207,9 +282,19 @@ export function ImageSelectionPanel(p: Props) {
                 <div className="flex h-full flex-col items-center justify-center gap-2 py-8 text-center">
                   <p className="text-[12px] text-koma-muted">No comic images detected yet. Scroll to load more pages, then rescan — or use Screenshot to capture a visible region.</p>
                 </div>
+              ) : visibleCandidates.length === 0 ? (
+                <div className="flex h-full flex-col items-center justify-center gap-2 py-8 text-center">
+                  <p className="text-[12px] text-koma-muted">
+                    {collectionFilter === 'translated'
+                      ? 'No translated images yet. Translate an image from Website or Koma first.'
+                      : collectionFilter === 'koma'
+                        ? 'No Koma Images yet. Use Screenshot to capture a visible region.'
+                        : 'No website images found. Use Auto detect or Rescan.'}
+                  </p>
+                </div>
               ) : (
                 <div className="grid grid-cols-3 gap-2">
-                  {p.candidates.map((c, i) => (
+                  {p.candidates.map((c, i) => matchesCollection(c, collectionFilter) ? (
                     <ImagePreview
                       key={c.id}
                       candidate={c}
@@ -218,6 +303,7 @@ export function ImageSelectionPanel(p: Props) {
                       selectedRegionId={p.selectedRegion?.candidateId === c.id ? p.selectedRegion.regionId : undefined}
                       onSelectRegion={p.onSelectRegion}
                       onMoveRegion={p.onMoveRegion}
+                      onResizeRegion={p.onResizeRegion}
                       onManualCapture={p.onManualCapture}
                       onToggle={p.onToggle}
                       onRetryExtract={p.onRetryExtract}
@@ -228,7 +314,7 @@ export function ImageSelectionPanel(p: Props) {
                       onMarkRegion={p.onMarkRegion}
                       onView={p.onView}
                     />
-                  ))}
+                  ) : null)}
                 </div>
               )}
             </div>
@@ -293,7 +379,7 @@ export function ImageSelectionPanel(p: Props) {
           selectedRegionId={p.selectedRegion?.candidateId === viewing.id ? p.selectedRegion.regionId : undefined}
           onSelectRegion={(regionId) => p.onSelectRegion(viewing.id, regionId)}
           onMoveRegion={(regionId, offsetX, offsetY) => p.onMoveRegion(viewing.id, regionId, offsetX, offsetY)}
-          onResizeRegion={(regionId, width, height) => p.onResizeRegion(viewing.id, regionId, width, height)}
+          onResizeRegion={(regionId, width, height, offsetX, offsetY) => p.onResizeRegion(viewing.id, regionId, width, height, offsetX, offsetY)}
           onClose={p.onCloseView}
           onEditRegion={(regionId) => {
             p.onCloseView();

@@ -21,7 +21,9 @@ function loadTs(relPath) {
   return mod.exports;
 }
 
-const { adjustForOverlap, rectsOverlap } = loadTs('utils/overlay-geometry.ts');
+const {
+  adjustForOverlap, rectsOverlap, resizeRect, MIN_RESIZED_WIDTH, MIN_RESIZED_HEIGHT,
+} = loadTs('utils/overlay-geometry.ts');
 
 // --- no overlap: unchanged
 assert.deepEqual(adjustForOverlap([], 10, 20, 100, 40), { x: 10, y: 20 });
@@ -81,5 +83,59 @@ await assert.rejects(
   readBlobLimited(fakeRes([new Uint8Array(60), new Uint8Array(60)]), 100),
   /25 MB limit/,
 );
+
+// --- 8-handle resize: corners move both edges, sides move only theirs.
+const start = { x: 100, y: 50, width: 80, height: 40 };
+assert.deepEqual(resizeRect(start, 'se', 20, 10, 20, 16), { x: 100, y: 50, width: 100, height: 50 });
+assert.deepEqual(resizeRect(start, 'nw', 20, 10, 20, 16), { x: 120, y: 60, width: 60, height: 30 });
+assert.deepEqual(resizeRect(start, 'ne', 20, 10, 20, 16), { x: 100, y: 60, width: 100, height: 30 });
+assert.deepEqual(resizeRect(start, 'sw', 20, 10, 20, 16), { x: 120, y: 50, width: 60, height: 50 });
+assert.deepEqual(resizeRect(start, 'e', 15, 99, 20, 16), { x: 100, y: 50, width: 95, height: 40 });
+assert.deepEqual(resizeRect(start, 'w', 15, 99, 20, 16), { x: 115, y: 50, width: 65, height: 40 });
+assert.deepEqual(resizeRect(start, 's', 99, 12, 20, 16), { x: 100, y: 50, width: 80, height: 52 });
+assert.deepEqual(resizeRect(start, 'n', 99, 12, 20, 16), { x: 100, y: 62, width: 80, height: 28 });
+
+// --- minima: drags can never cross zero/negative; opposite edge stays put.
+assert.deepEqual(
+  resizeRect(start, 'se', -1000, -1000, MIN_RESIZED_WIDTH, MIN_RESIZED_HEIGHT),
+  { x: 100, y: 50, width: MIN_RESIZED_WIDTH, height: MIN_RESIZED_HEIGHT },
+);
+assert.deepEqual(
+  resizeRect(start, 'nw', 1000, 1000, MIN_RESIZED_WIDTH, MIN_RESIZED_HEIGHT),
+  { x: 180 - MIN_RESIZED_WIDTH, y: 90 - MIN_RESIZED_HEIGHT, width: MIN_RESIZED_WIDTH, height: MIN_RESIZED_HEIGHT },
+);
+assert.deepEqual(
+  resizeRect(start, 'w', 1000, 0, MIN_RESIZED_WIDTH, MIN_RESIZED_HEIGHT),
+  { x: 180 - MIN_RESIZED_WIDTH, y: 50, width: MIN_RESIZED_WIDTH, height: 40 },
+);
+
+// --- wiring: both React surfaces use the shared 8-handle component and the
+// editor no longer asks for numeric width/height.
+for (const rel of ['components/OverlayViewer.tsx', 'components/ImagePreview.tsx']) {
+  const src = readFileSync(join(root, rel), 'utf8');
+  assert.ok(src.includes('<ResizeHandles'), `${rel} must render resize handles`);
+  assert.ok(src.includes('resizeRect('), `${rel} must resize via resizeRect`);
+}
+const handles = readFileSync(join(root, 'components/ResizeHandles.tsx'), 'utf8');
+for (const dir of ['nw', 'ne', 'se', 'sw', "'n'", "'s'", "'e'", "'w'"]) {
+  assert.ok(handles.includes(dir), `ResizeHandles must include ${dir}`);
+}
+
+// --- actual website overlay: handles live in renderRegionOverlay's DOM,
+// selection sync shows/hides them, drags commit via RESIZE_REGION_EVENT.
+const pageDisplay = readFileSync(join(root, 'services/translated-display.ts'), 'utf8');
+assert.ok(pageDisplay.includes('RESIZE_REGION_EVENT'), 'page overlay must dispatch resize commits');
+assert.ok(pageDisplay.includes('resizeRect('), 'page overlay resize must reuse resizeRect');
+assert.ok(pageDisplay.includes('data-koma-resize-handle'), 'page overlay handles must be marked');
+assert.ok(pageDisplay.includes('function addResizeHandles'), 'page overlay must build handles on selection');
+assert.ok(pageDisplay.includes('function removeResizeHandles'), 'page overlay must hide handles on deselect');
+assert.ok(pageDisplay.includes('MIN_RESIZED_WIDTH'), 'page overlay resize must clamp to minima');
+for (const dir of ["'nw'", "'ne'", "'se'", "'sw'", "'n'", "'s'", "'e'", "'w'"]) {
+  assert.ok(pageDisplay.includes(`direction: ${dir}`), `page overlay must include ${dir} handle`);
+}
+const root2 = readFileSync(join(root, 'components/KomaRoot.tsx'), 'utf8');
+assert.ok(root2.includes('RESIZE_REGION_EVENT'), 'KomaRoot must listen for page resize commits');
+assert.ok(root2.includes('handleResizeRegion(detail.candidateId, detail.regionId, detail.width, detail.height, detail.offsetX, detail.offsetY)'),
+  'page resize commit must flow into handleResizeRegion/applyRegionEdit');
 
 console.log('overlay-geometry + limited-blob regression checks: PASS');

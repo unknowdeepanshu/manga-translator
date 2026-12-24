@@ -9,6 +9,91 @@ export type ImageStatus =
   | 'done'
   | 'failed';
 
+/**
+ * Where an image came from, for display only (processing is identical):
+ * - 'website': detected on the page being read (img/background/canvas).
+ *   Includes website images later recovered with a manual screenshot —
+ *   their origin is still the website.
+ * - 'koma': a Koma Image, captured with Koma's own Screenshot tool
+ *   (the only records with kind 'screenshot').
+ */
+export type ImageSource = 'website' | 'koma';
+
+export function imageSourceOf(image: Pick<DetectedImage, 'kind'>): ImageSource {
+  return image.kind === 'screenshot' ? 'koma' : 'website';
+}
+
+/**
+ * Visibility-only helpers for the source filter: they return new arrays /
+ * counts but never mutate, copy, or drop the underlying records — the two
+ * filtered views partition the collection (disjoint, union = all images,
+ * original order and object identity preserved).
+ */
+export function filterBySource<T extends Pick<DetectedImage, 'kind'>>(
+  images: readonly T[],
+  source: ImageSource,
+): T[] {
+  return images.filter((image) => imageSourceOf(image) === source);
+}
+
+export function countBySource(
+  images: readonly Pick<DetectedImage, 'kind'>[],
+): Record<ImageSource, number> {
+  let website = 0;
+  let koma = 0;
+  for (const image of images) {
+    if (imageSourceOf(image) === 'koma') koma++;
+    else website++;
+  }
+  return { website, koma };
+}
+
+/**
+ * The three panel collections. Website/Koma partition by source; Translated
+ * overlaps both — it holds every successfully translated image (backend
+ * result present), whatever its source. Membership is a view only: an
+ * image is never moved, copied, or removed from the underlying collection.
+ */
+export type ImageCollection = ImageSource | 'translated';
+
+export function isTranslatedImage(
+  image: Pick<DetectedImage, 'status' | 'translatedUrl'>,
+): boolean {
+  return image.status === 'done' && !!image.translatedUrl;
+}
+
+export function matchesCollection(
+  image: Pick<DetectedImage, 'kind' | 'status' | 'translatedUrl'>,
+  collection: ImageCollection,
+): boolean {
+  return collection === 'translated'
+    ? isTranslatedImage(image)
+    : imageSourceOf(image) === collection;
+}
+
+export function filterByCollection<T extends Pick<DetectedImage, 'kind' | 'status' | 'translatedUrl'>>(
+  images: readonly T[],
+  collection: ImageCollection,
+): T[] {
+  return images.filter((image) => matchesCollection(image, collection));
+}
+
+export function countByCollection(
+  images: readonly Pick<DetectedImage, 'kind' | 'status' | 'translatedUrl'>[],
+): Record<ImageCollection, number> {
+  const counts: Record<ImageCollection, number> = { website: 0, koma: 0, translated: 0 };
+  for (const image of images) {
+    counts[imageSourceOf(image)]++;
+    if (isTranslatedImage(image)) counts.translated++;
+  }
+  return counts;
+}
+
+export const IMAGE_SOURCE_LABELS: Record<ImageSource, string> = {
+  website: 'From Website',
+  koma: 'Koma Image',
+};
+
 export interface DetectedImage {
   id: string;
   kind: ImageKind;

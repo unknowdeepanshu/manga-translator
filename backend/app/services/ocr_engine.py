@@ -1,7 +1,11 @@
 from __future__ import annotations
 
+import importlib.util
 import logging
+import os
+import sys
 import threading
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -24,13 +28,85 @@ _loaded_info: dict[str, Any] = {
 }
 
 
+def runtime_diagnostics() -> dict[str, Any]:
+    """Identify the interpreter/codebase actually executing OCR.
+
+    ``No module named 'paddleocr'`` at OCR time almost always means the
+    server was launched with a bare/global ``python`` instead of
+    ``backend\\.venv\\Scripts\\python.exe`` (activating a venv in one
+    terminal does not affect another process, and a stray server can keep
+    owning port 8001).  Surfacing this in logs and ``/health`` makes the
+    wrong interpreter obvious instead of looking like a missing install.
+    """
+    spec = None
+    spec_error: str | None = None
+    try:
+        spec = importlib.util.find_spec("paddleocr")
+    except Exception as exc:  # noqa: BLE001 - diagnostics must never raise
+        spec_error = str(exc)
+    module_file = Path(__file__).resolve()
+    return {
+        "python_executable": sys.executable,
+        "python_version": sys.version,
+        "cwd": os.getcwd(),
+        "sys_prefix": sys.prefix,
+        "base_prefix": sys.base_prefix,
+        "virtual_env": os.environ.get("VIRTUAL_ENV"),
+        "backend_dir": str(module_file.parents[2]),
+        "ocr_module_file": str(module_file),
+        "sys_path": list(sys.path),
+        "paddleocr_found": spec is not None,
+        "paddleocr_spec_origin": spec.origin if spec is not None else None,
+        "paddleocr_spec_error": spec_error,
+    }
+
+
+def log_runtime_diagnostics(context: str) -> dict[str, Any]:
+    diagnostics = runtime_diagnostics()
+    logger.info(
+        "OCR RUNTIME DIAGNOSTICS (%s): python_executable=%s python_version=%s "
+        "cwd=%s backend_dir=%s ocr_module_file=%s sys_prefix=%s virtual_env=%s "
+        "paddleocr_found=%s paddleocr_spec_origin=%s sys_path=%s",
+        context,
+        diagnostics["python_executable"],
+        diagnostics["python_version"],
+        diagnostics["cwd"],
+        diagnostics["backend_dir"],
+        diagnostics["ocr_module_file"],
+        diagnostics["sys_prefix"],
+        diagnostics["virtual_env"],
+        diagnostics["paddleocr_found"],
+        diagnostics["paddleocr_spec_origin"],
+        diagnostics["sys_path"],
+    )
+    return diagnostics
+
+
 def ocr_status() -> dict[str, Any]:
-    return {**_loaded_info, "cached_langs": list(_ocr_cache.keys())}
+    return {
+        **_loaded_info,
+        "cached_langs": list(_ocr_cache.keys()),
+        "runtime": runtime_diagnostics(),
+    }
 
 
 def _init_paddleocr(lang: str):
     global _load_error
-    from paddleocr import PaddleOCR
+    diagnostics = log_runtime_diagnostics(f"init PaddleOCR lang={lang}")
+    try:
+        from paddleocr import PaddleOCR
+    except ModuleNotFoundError as exc:
+        if exc.name == "paddleocr":
+            raise ModuleNotFoundError(
+                "No module named 'paddleocr' in the running backend process "
+                f"(python_executable={diagnostics['python_executable']}, "
+                f"paddleocr_spec_origin={diagnostics['paddleocr_spec_origin']}). "
+                "Restart the backend with backend\\.venv\\Scripts\\python.exe "
+                "-m uvicorn app.main:app (a bare `python` uses the global "
+                "interpreter, which does not have paddleocr).",
+                name="paddleocr",
+            ) from exc
+        raise
 
     kwargs: dict[str, Any] = {
         "lang": lang,
@@ -169,6 +245,7 @@ def get_detector():
     with _lock:
         if "default" in _det_cache:
             return _det_cache["default"]
+        log_runtime_diagnostics("init TextDetection")
         try:
             from paddleocr import TextDetection
 
@@ -235,7 +312,10 @@ def parse_predict_result(result: Any) -> list[dict[str, Any]]:
     return regions
 
 
-def detect_image(image_bgr: np.ndarray) -> list[dict[str, Any]]:
+def detect_image(
+    image_bgr: np.ndarray,
+    lang: str | None = None,
+) -> list[dict[str, Any]]:
     # PaddleOCR engines are not documented as thread-safe.  Serialize inference
     # so concurrent requests cannot corrupt shared model state; the FastAPI
     # layer still bounds queueing and keeps the event loop free.
@@ -246,7 +326,10 @@ def detect_image(image_bgr: np.ndarray) -> list[dict[str, Any]]:
             parsed = parse_predict_result(result)
             if parsed:
                 return parsed
-        ocr = get_ocr("ch")
+        # Fall back to OCR using the specified language code; when none is
+        # provided the previous default of "ch" is kept for backward compatibility.
+        fallback_lang = lang or "ch"
+        ocr = get_ocr(fallback_lang)
         result = ocr.predict(image_bgr)
         return parse_predict_result(result)
 

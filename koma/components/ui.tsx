@@ -1,4 +1,6 @@
 import type { ButtonHTMLAttributes, ReactNode } from 'react';
+import { IMAGE_SOURCE_LABELS, type ImageSource } from '~/types/image';
+import { GlobeIcon, ImageIcon } from './icons';
 
 const KOMA_ICON_URL = chrome.runtime.getURL('/icons/128_round.png');
 
@@ -43,6 +45,41 @@ export function IconButton({ label, children, className = '', ...rest }: ButtonH
     >
       {children}
     </button>
+  );
+}
+
+/**
+ * Source identification for an image: website-detected vs Koma-captured.
+ * `overlay` sits on the preview image (solid, high contrast); `inline` is
+ * for rows/headers (tinted). Koma images carry the purple accent.
+ */
+export function SourceBadge({
+  source,
+  variant = 'overlay',
+  className = '',
+}: {
+  source: ImageSource;
+  variant?: 'overlay' | 'inline';
+  className?: string;
+}) {
+  const koma = source === 'koma';
+  const Icon = koma ? ImageIcon : GlobeIcon;
+  const palette =
+    variant === 'overlay'
+      ? koma
+        ? 'bg-koma-accent-dark text-white shadow-sm'
+        : 'bg-koma-ink/70 text-white'
+      : koma
+        ? 'bg-koma-accent-dark/20 text-koma-accent ring-1 ring-koma-accent-dark/40'
+        : 'bg-koma-sand text-koma-muted ring-1 ring-koma-border';
+  return (
+    <span
+      title={koma ? 'Koma Image — captured with Koma Screenshot' : 'From Website — detected on this page'}
+      className={`inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-semibold leading-none ${palette} ${className}`}
+    >
+      <Icon size={11} />
+      {IMAGE_SOURCE_LABELS[source]}
+    </span>
   );
 }
 

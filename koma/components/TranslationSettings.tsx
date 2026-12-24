@@ -2,10 +2,13 @@ import { useEffect, useState } from 'react';
 import { TARGET_LANGUAGES, type CreditEstimate, type TargetLanguage } from '~/types/translation';
 import { creditService } from '~/services/credit-service';
 import { authStore } from '~/stores/auth-store';
-import { KButton } from './ui';
+import { KButton, SourceBadge } from './ui';
 
 interface Props {
   selectedCount: number;
+  /** Selected-image breakdown by source, when provided by the panel. */
+  websiteCount?: number;
+  komaCount?: number;
   initialLang: string;
   error?: string;
   onConfirm: (targetLang: string) => void;
@@ -13,7 +16,7 @@ interface Props {
 }
 
 /** Shown before translation. Source language is automatic (backend-detected). */
-export function TranslationSettings({ selectedCount, initialLang, error, onConfirm, onBack }: Props) {
+export function TranslationSettings({ selectedCount, websiteCount, komaCount, initialLang, error, onConfirm, onBack }: Props) {
   const { user } = authStore.useAuthState();
   const [lang, setLang] = useState<TargetLanguage>((TARGET_LANGUAGES.some((l) => l.code === initialLang) ? initialLang : 'en') as TargetLanguage);
   const [estimate, setEstimate] = useState<CreditEstimate | null>(null);
@@ -41,6 +44,22 @@ export function TranslationSettings({ selectedCount, initialLang, error, onConfi
   return (
     <div className="space-y-3 p-3">
       <h3 className="text-[13px] font-semibold">Translate {selectedCount} image{selectedCount === 1 ? '' : 's'}</h3>
+      {(websiteCount ?? 0) + (komaCount ?? 0) > 0 && (
+        <p className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-koma-muted">
+          {(websiteCount ?? 0) > 0 && (
+            <span className="inline-flex items-center gap-1.5">
+              <SourceBadge source="website" variant="inline" />
+              {websiteCount} selected
+            </span>
+          )}
+          {(komaCount ?? 0) > 0 && (
+            <span className="inline-flex items-center gap-1.5">
+              <SourceBadge source="koma" variant="inline" />
+              {komaCount} selected
+            </span>
+          )}
+        </p>
+      )}
 
       <label className="block text-[12px] text-koma-muted">
         Target language

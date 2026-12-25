@@ -4,12 +4,12 @@ import cv2
 import numpy as np
 from fastapi import APIRouter, HTTPException
 
-from app.services.panel_detector import detect_panels
-from app.services.bubble_detector import (
+from app.services.detection.panel_detector import detect_panels
+from app.services.detection.bubble_detector import (
     REGION_TYPES,
     match_regions_to_bubbles,
 )
-from app.services.segmented_inference import detect_bubbles_segmented
+from app.services.segmentation.segmented_inference import detect_bubbles_segmented
 from app.storage.local_storage import store, timed
 from app.utils.geometry import polygon_to_bbox
 from app.utils.image_utils import read_image_bgr, write_image

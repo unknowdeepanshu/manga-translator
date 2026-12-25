@@ -7,21 +7,22 @@ from fastapi import APIRouter, HTTPException
 from app.api.language import detect_language_for_image
 from app.core import concurrency as _concurrency
 from app.schemas.ocr import ManualRegionRequest, OcrCorrectionRequest, OcrOptions
-from app.services.bubble_detector import detect_bubbles, match_regions_to_bubbles
-from app.services.bubble_ocr import (
+from app.services.detection.bubble_detector import detect_bubbles, match_regions_to_bubbles
+from app.services.ocr.bubble_ocr import (
     is_weak_text,
     refine_ocr_with_bubbles,
     text_quality,
 )
-from app.services.region_classifier import classify_region
-from app.services.image_composer import debug_overlay
-from app.services.image_preprocessing import ocr_variants
-from app.services.ocr_engine import recognize_image
-from app.services.segmented_inference import (
+from app.services.regions.region_classifier import classify_region
+from app.services.regions.grouping import group_text_regions
+from app.services.diagnostics.debug_overlay import debug_overlay
+from app.services.intake.image_preprocessing import ocr_variants
+from app.services.ocr.ocr_engine import recognize_image
+from app.services.segmentation.segmented_inference import (
     detect_bubbles_segmented,
     recognize_image_segmented,
 )
-from app.services.text_segmentation import crop_polygon
+from app.services.removal.text_segmentation import crop_polygon
 from app.storage.local_storage import new_id, store, timed
 from app.utils.geometry import bbox_to_polygon, polygon_to_bbox, text_orientation
 from app.utils.image_utils import read_image_bgr, write_image
@@ -366,6 +367,7 @@ def _run_ocr_impl(options: OcrOptions):
         allow = set(options.region_ids)
         regions = [r for r in regions if r["region_id"] in allow]
 
+    translation_units = group_text_regions(regions, source_code=lang)
     elapsed = round((timed() - t0) * 1000, 1)
     vis = debug_overlay(original_image, regions)
     write_image(store.output_dir(options.image_id) / "ocr_vis.png", vis)
@@ -373,6 +375,8 @@ def _run_ocr_impl(options: OcrOptions):
     payload = {
         "image_id": options.image_id,
         "regions": regions,
+        "translation_units": translation_units,
+        "translation_unit_count": len(translation_units),
         "image_width": original_width,
         "image_height": original_height,
         "coordinate_space": "original",

@@ -6,7 +6,7 @@ from fastapi import APIRouter, HTTPException
 
 from app.core import concurrency as _concurrency
 from app.schemas.text_removal import TextRemovalRequest
-from app.services.text_remover import (
+from app.services.removal.text_remover import (
     _mask_overlay,
     bubble_fill_hints,
     build_text_mask,

@@ -3,8 +3,8 @@ from __future__ import annotations
 from fastapi import APIRouter, HTTPException
 
 from app.schemas.detection import DetectionOptions, DetectionResponse
-from app.services.image_composer import debug_overlay
-from app.services.text_detector import detect_text_regions
+from app.services.diagnostics.debug_overlay import debug_overlay
+from app.services.detection.text_detector import detect_text_regions
 from app.storage.local_storage import store, timed
 from app.utils.image_utils import read_image_bgr, write_image
 

@@ -4,7 +4,7 @@ import cv2
 import numpy as np
 from fastapi import APIRouter, HTTPException
 
-from app.services.panel_detector import classify_region_layout, detect_panels, match_regions_to_panels
+from app.services.detection.panel_detector import classify_region_layout, detect_panels, match_regions_to_panels
 from app.storage.local_storage import store, timed
 from app.utils.geometry import polygon_to_bbox
 from app.utils.image_utils import read_image_bgr, write_image

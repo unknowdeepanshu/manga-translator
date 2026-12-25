@@ -4,12 +4,12 @@ from typing import Any
 
 from fastapi import APIRouter, File, Form, HTTPException, UploadFile
 
-from app.services.image_intake import (
+from app.services.intake.image_intake import (
     persist_image,
     read_upload_limited,
     validate_image_bytes,
 )
-from app.services.image_preprocessing import preprocess
+from app.services.intake.image_preprocessing import preprocess
 from app.storage.local_storage import store, timed
 from app.utils.image_utils import read_image_bgr, write_image
 

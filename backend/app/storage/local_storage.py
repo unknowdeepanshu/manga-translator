@@ -14,7 +14,6 @@ from app.config import OUTPUT_DIR, UPLOAD_DIR, ensure_dirs
 
 _lock = threading.Lock()
 STATS_FILE = OUTPUT_DIR / "_stats.json"
-HISTORY_FILE = OUTPUT_DIR / "_history.json"
 
 
 def _atomic_write_text(path: Path, text: str) -> None:
@@ -105,9 +104,6 @@ class LocalStore:
         for root in (UPLOAD_DIR / image_id, OUTPUT_DIR / image_id):
             if root.exists():
                 shutil.rmtree(root, ignore_errors=True)
-        history = self.load_history()
-        history = [h for h in history if h.get("image_id") != image_id]
-        self._write_history(history)
 
     def bump_stat(self, key: str, elapsed_ms: float | None = None) -> None:
         with _lock:
@@ -129,20 +125,6 @@ class LocalStore:
             for name, val in timings.items()
         }
         return {**stats, "average_ms": averages, "image_count": len(self.list_images())}
-
-    def append_history(self, entry: dict[str, Any]) -> dict[str, Any]:
-        entry = {**entry, "id": entry.get("id") or new_id("run"), "created_at": utcnow()}
-        with _lock:
-            history = self.load_history()
-            history.insert(0, entry)
-            self._write_history(history[:200])
-        return entry
-
-    def load_history(self) -> list[dict[str, Any]]:
-        return self._read_json(HISTORY_FILE) if HISTORY_FILE.exists() else []
-
-    def _write_history(self, history: list[dict[str, Any]]) -> None:
-        self._write_json(HISTORY_FILE, history)
 
     def _read_json(self, path: Path) -> Any:
         if not path.exists():

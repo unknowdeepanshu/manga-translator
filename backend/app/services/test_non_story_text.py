@@ -7,7 +7,7 @@ import cv2
 import numpy as np
 
 from app.services.non_story_text import classify_story_regions
-from app.services.region_policy import classify_region as policy
+from app.services.regions.region_policy import classify_region as policy
 
 W, H = 800, 1600
 

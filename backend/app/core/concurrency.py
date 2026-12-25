@@ -176,18 +176,6 @@ async def run_ocr(func: Callable[..., T], *args: Any) -> T:
         )
 
 
-async def run_translation(func: Callable[..., T], *args: Any) -> T:
-    async with _slot("translation", config.TRANSLATION_MAX_CONCURRENCY):
-        return await _run(
-            _thread_pool("translation", config.TRANSLATION_MAX_CONCURRENCY),
-            func,
-            args,
-            {},
-            timeout=config.TRANSLATION_TIMEOUT_SECONDS,
-            stage="translation",
-        )
-
-
 async def run_inpaint(func: Callable[..., T], *args: Any) -> T:
     async with _slot("inpaint", config.INPAINT_MAX_CONCURRENCY):
         process_pool = _get_process_pool()
@@ -302,27 +290,17 @@ def concurrency_status() -> dict[str, Any]:
         "max_concurrent_requests": config.MAX_CONCURRENT_REQUESTS,
         "active": active,
         "queued": queued,
-        "jobs": job_queue_status(),
         "limits": {
             "ocr": config.OCR_MAX_CONCURRENCY,
             "inpaint": config.INPAINT_MAX_CONCURRENCY,
             "inpaint_process_workers": config.INPAINT_PROCESS_WORKERS,
-            "translation": config.TRANSLATION_MAX_CONCURRENCY,
             "io": config.IO_MAX_THREADS,
-            "jobs": config.JOB_MAX_CONCURRENT_JOBS,
-            "job_images": config.JOB_IMAGE_CONCURRENCY,
         },
     }
 
 
 def shutdown() -> None:
-    global _process_pool, _job_pool
-    with _job_pool_lock:
-        if _job_pool is not None:
-            logger.info("Shutting down translation job pool (%d inflight)", len(_job_inflight))
-            _job_pool.shutdown(wait=False, cancel_futures=True)
-            _job_pool = None
-        _job_inflight.clear()
+    global _process_pool
     with _executor_lock:
         for name, pool in _thread_pools.items():
             logger.info("Shutting down %s thread pool", name)

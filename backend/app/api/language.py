@@ -5,7 +5,7 @@ from typing import Any
 from fastapi import APIRouter, HTTPException
 
 from app.schemas.language import LanguageDetectRequest
-from app.services.language_detection import detect_image_language
+from app.services.ocr.language_detection import detect_image_language
 from app.storage.local_storage import store
 from app.utils.image_utils import read_image_bgr
 
